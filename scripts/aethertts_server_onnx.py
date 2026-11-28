@@ -3,8 +3,8 @@
 AetherTTS (a9) 网页演示服务 · ONNX Runtime 推理版（推理链路不加载 PyTorch）：
 浏览器输入文本 -> 本服务合成 -> 浏览器自动播放（边合成边推流、边收边播）。
 
-推理复用 scripts/infer_onnx.py 的引擎与 scripts/text_frontend.py 的纯 Python 前端，
-只依赖 numpy + onnxruntime + pypinyin；模型由 scripts/export_onnx.py 导出。
+推理复用 scripts/infer_onnx.py 的引擎与 scripts/lexicon_frontend.py 的零依赖静态词典前端，
+仅依赖 numpy + onnxruntime（推理期无需 jieba / pypinyin / g2p_en / PyTorch）；模型由 scripts/export_onnx.py 导出。
 HTTP 层与网页端由 scripts/tts_http.py 提供，与 PyTorch 版 scripts/aethertts_server.py 的接口、页面完全一致。
 
 网页端可以按请求选择「后端」与「精度」：每个组合在第一次用到时才加载，/api/info 的 options 字段列出当前可选项。

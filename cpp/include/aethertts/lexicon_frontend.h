@@ -1,0 +1,193 @@
+#ifndef AETHERTTS_LEXICON_FRONTEND_H_
+#define AETHERTTS_LEXICON_FRONTEND_H_
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace aethertts {
+
+struct PhonemeToken {
+  int64_t phoneme_id = 0;
+  int64_t lang_id = 0;
+  int64_t boundary_id = 0;
+
+  bool operator==(const PhonemeToken& o) const {
+    return phoneme_id == o.phoneme_id && lang_id == o.lang_id &&
+           boundary_id == o.boundary_id;
+  }
+  bool operator!=(const PhonemeToken& o) const { return !(*this == o); }
+};
+
+struct PhonemeUpdate {
+  bool is_patch = false;
+  int64_t from_global_idx = 0;  // Used when is_patch == true
+  std::vector<PhonemeToken> tokens;
+};
+
+// Zero-dependency static lexicon + DAG word segmenter + bilingual phoneme G2P.
+// Replaces Python jieba + pypinyin + g2p_en with offline-compiled TSV lexicons.
+class LexiconFrontend {
+ public:
+  LexiconFrontend() = default;
+
+  // Initialize vocab from onnx_meta.json and load TSV lexicons from lexicon_dir.
+  void Load(const std::vector<std::string>& vocab,
+            const std::string& lexicon_dir);
+
+  // Full offline text -> (phoneme_ids, lang_ids, boundary_ids) with <bos>..<eos>.
+  std::vector<PhonemeToken> TextToTokens(const std::string& utf8_text) const;
+
+  // Segment a pure CJK codepoint span using jieba-equivalent DAG DP.
+  std::vector<std::pair<size_t, size_t>> SegmentZh(
+      const std::vector<char32_t>& chars) const;
+
+  // Convert a pure CJK codepoint span into per-syllable units with sandhi/erhua/bounds.
+  struct SyllableUnit {
+    size_t char_start = 0;
+    size_t char_end = 0;  // Usually char_start + 1; char_start + 2 when merged with '儿'
+    std::vector<PhonemeToken> tokens;
+  };
+
+  std::vector<SyllableUnit> ZhSpanToUnits(const std::vector<char32_t>& chars,
+                                          int64_t first_bound) const;
+
+  // Convert an English word (ASCII letters / ' / -) into tokens.
+  std::vector<PhonemeToken> EnWordToTokens(const std::string& word,
+                                           int64_t first_bound) const;
+
+  // Normalize a Chinese or English number string (digits + optional decimal + optional '%').
+  std::string NormalizeZhNumber(const std::string& num_str, bool is_percent) const;
+  std::string NormalizeEnNumber(const std::string& num_str, bool is_percent) const;
+
+  int64_t TokenId(const std::string& tok) const;
+  int64_t pad_id() const { return pad_id_; }
+  int64_t bos_id() const { return bos_id_; }
+  int64_t eos_id() const { return eos_id_; }
+  int64_t unk_id() const { return unk_id_; }
+
+  // Helper utilities exposed for streaming frontend
+  static std::vector<char32_t> DecodeUtf8(const std::string& s);
+  static std::string EncodeUtf8(const std::vector<char32_t>& cps);
+  static std::string EncodeUtf8Char(char32_t cp);
+  static bool IsCjk(char32_t cp);
+  static char32_t NormalizeChar(char32_t cp);
+
+ private:
+  struct WordEntry {
+    int32_t freq = 1;
+    std::vector<std::string> override_pinyin;  // Empty if matches per-char defaults
+  };
+
+  void SplitZhSyllable(const std::string& syl, std::vector<std::string>& out) const;
+  bool IsLexicalNonErhua(const std::vector<char32_t>& chars, size_t idx) const;
+
+  std::unordered_map<std::string, int64_t> tok2id_;
+  int64_t pad_id_ = 0;
+  int64_t bos_id_ = 1;
+  int64_t eos_id_ = 2;
+  int64_t unk_id_ = 3;
+
+  // Chinese lexicon
+  std::unordered_map<char32_t, std::string> zh_char_py_;
+  std::unordered_map<char32_t, int32_t> zh_char_freq_;
+  std::unordered_map<std::string, WordEntry> zh_words_;
+  std::unordered_set<std::string> zh_prefixes_;
+  size_t max_word_len_ = 8;
+  double log_total_freq_ = 1.0;
+
+  // English lexicon (lowercase -> ARPAbet tokens without "en_" prefix)
+  std::unordered_map<std::string, std::vector<std::string>> en_words_;
+};
+
+// Zero-delay speculative streaming frontend with uncommitted lookahead patching.
+// Never queues CJK characters: emits phonemes immediately on every character,
+// and emits Patch updates whenever later context alters uncommitted phonemes
+// (polyphones, 一/不 sandhi, 3rd-tone sandhi, erhua, word boundaries, numbers,
+// or streaming English words). Already-committed syllables (ph_start < committed_count)
+// are strictly frozen so already-generated audio is never altered or corrupted.
+class SpeculativeStreamingFrontend {
+ public:
+  explicit SpeculativeStreamingFrontend(const LexiconFrontend& frontend);
+
+  void Reset();
+
+  // Feed arbitrary UTF-8 text chunk (even 1 byte / 1 char at a time).
+  // `committed_count` is the current number of committed phonemes in the downstream
+  // acoustic engine. Returns append/patch operations to apply downstream.
+  std::vector<PhonemeUpdate> PushText(const std::string& utf8_chunk,
+                                      int64_t committed_count);
+
+  // Flush any remaining state and emit <eos>.
+  std::vector<PhonemeUpdate> Finish(int64_t committed_count);
+
+  int64_t total_emitted() const { return total_emitted_; }
+  int64_t speculative_emits() const { return speculative_emits_; }
+  int64_t patches_emitted() const { return patches_emitted_; }
+  int64_t patches_clipped() const { return patches_clipped_; }
+
+ private:
+  enum class ActiveMode { kNone, kZh, kEn, kNumber };
+
+  struct EmittedUnit {
+    size_t char_start = 0;
+    size_t char_end = 0;
+    int64_t ph_start = 0;
+    int64_t ph_end = 0;
+    std::vector<PhonemeToken> tokens;
+  };
+
+  void EnsureBos(std::vector<PhonemeUpdate>& updates);
+  void ReconcileZh(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
+  void ReconcileEn(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
+  void ReconcileNumber(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
+  void FinalizeActive(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
+  void EmitRawAppend(const std::vector<PhonemeToken>& toks,
+                     std::vector<PhonemeUpdate>& updates);
+  void EmitTailReconcile(int64_t base_global_idx,
+                         const std::vector<PhonemeToken>& old_tail,
+                         const std::vector<PhonemeToken>& new_tail,
+                         std::vector<PhonemeUpdate>& updates);
+
+  const LexiconFrontend& fe_;
+  std::string utf8_carry_;  // Handles split multi-byte UTF-8 sequences across chunks
+  bool bos_emitted_ = false;
+  bool finished_ = false;
+  int64_t pending_bound_ = 4;
+  int64_t total_emitted_ = 0;
+  bool seen_zh_ = false;
+  bool seen_en_ = false;
+  bool pending_hash_ = false;  // Tracks '#' for '#1'.. '#4' prosody markers
+
+  ActiveMode active_mode_ = ActiveMode::kNone;
+
+  // Active Chinese span state
+  int64_t zh_first_bound_ = 4;
+  std::vector<char32_t> zh_chars_;
+  std::vector<EmittedUnit> zh_units_;
+
+  // Active English word state
+  int64_t en_first_bound_ = 4;
+  std::string en_word_;
+  int64_t en_ph_start_ = 0;
+  std::vector<PhonemeToken> en_emitted_;
+
+  // Active number state (speculatively emitted & patched as digits/'%' arrive)
+  int64_t num_first_bound_ = 4;
+  bool num_is_zh_ = true;
+  std::string num_str_;
+  bool num_has_percent_ = false;
+  int64_t num_ph_start_ = 0;
+  std::vector<PhonemeToken> num_emitted_;
+
+  // Stats
+  int64_t speculative_emits_ = 0;
+  int64_t patches_emitted_ = 0;
+  int64_t patches_clipped_ = 0;
+};
+
+}  // namespace aethertts
+
+#endif  // AETHERTTS_LEXICON_FRONTEND_H_

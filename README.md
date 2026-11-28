@@ -39,11 +39,17 @@ AetherTTS/
 ├── README.md                                     # 项目总览与四阶段路线图（当前文件）
 ├── notebooks/
 │   └── AetherTTS_Colab_Phase1_Experiment.ipynb   # 单一真相源 Notebook（a10 唯一主力 E3 + v5 真清浊音 + MelGAN + 48 阶啁啾谐波源）
+├── cpp/                                          # sherpa-onnx 风格 C++17 流式引擎 + 稳定 C ABI (libaethertts_c_api) + CLI/单测（零 Python/jieba/pypinyin）
+├── bindings/                                     # 多语言绑定（C / Python ctypes / Go cgo / Rust FFI / C# P/Invoke）与跨平台编译指南
+├── onnx_export/
+│   └── lexicon/                                  # 离线编译静态词典 (zh_chars.tsv / zh_words.tsv / en_words.tsv)，推理期零 jieba/pypinyin/g2p_en
 ├── scripts/
 │   ├── aethertts_phase1.py                       # 独立 Python CLI 运行器（含 --selftest / --profile-steps，由 sync 脚本确定性生成）
 │   ├── aethertts_lib.py                          # 无副作用纯模型与音系前端库（由 sync 脚本确定性生成，供诊断/推理直接 import）
+│   ├── build_lexicon.py                          # 离线静态词典编译脚本（仅构词典时用 pypinyin/jieba/cmudict）
+│   ├── lexicon_frontend.py                       # 纯标准库静态词典前端 + 0 字延迟推测式流式前端 (PatchPhonemes)
 │   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出、per-channel INT8 量化与数值一致性校验
-│   ├── infer_onnx.py                             # 零 PyTorch 依赖纯 CPU ONNX Runtime 推理脚本
+│   ├── infer_onnx.py                             # 零 PyTorch/jieba/pypinyin 依赖纯 CPU ONNX Runtime 推理脚本（支持 --stream-chars / --native）
 │   ├── aethertts_server_onnx.py                  # ONNX Runtime 流式 HTTP 演示服务 + web/index.html
 │   ├── diagnose_phase1.py                        # 8 链路逐级隔离诊断、对齐取证、93.75 Hz 调制/空洞检测与 ChunkAttn 校验
 │   ├── run_phase1_local.py                       # Notebook 顺序执行包装器

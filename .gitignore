@@ -49,3 +49,19 @@ runs/
 .DS_Store
 .vscode/
 .idea/
+
+# Native C++ / Rust / Go / Node.js build artifacts
+cpp/build/
+cpp/build-*/
+cpp/third_party/
+bindings/rust/target/
+bindings/nodejs/build/
+bindings/nodejs/node_modules/
+*.so
+*.so.*
+*.dylib
+*.dll
+*.a
+*.o
+*.node
+

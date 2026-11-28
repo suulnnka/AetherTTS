@@ -1,0 +1,7 @@
+[package]
+name = "aethertts"
+version = "0.1.0"
+edition = "2021"
+description = "Rust FFI binding for AetherTTS zero-dependency C++17 streaming ONNX TTS engine"
+
+[dependencies]

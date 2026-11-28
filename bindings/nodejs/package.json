@@ -1,0 +1,16 @@
+{
+  "name": "aethertts-node",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js (N-API) binding for AetherTTS streaming ONNX TTS engine",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "scripts": {
+    "build": "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j",
+    "build:gyp": "node-gyp rebuild",
+    "example": "node examples/stream_tts.js ../../onnx_export"
+  },
+  "license": "Apache-2.0"
+}
