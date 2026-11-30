@@ -75,6 +75,9 @@ AETHERTTS_API void AetherTtsDestroyEngine(AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetSampleRate(const AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetChunkSize(const AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetLookahead(const AetherTtsEngine* engine);
+/* Active quantization scheme: "w8a32_qad", "w8a32", "int8", or "fp32". */
+AETHERTTS_API const char* AetherTtsGetQuantizationScheme(
+    const AetherTtsEngine* engine);
 
 /* One-shot synthesis (convenience wrapper over streaming engine). */
 AETHERTTS_API AetherTtsAudio* AetherTtsSynthesize(

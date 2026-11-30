@@ -272,6 +272,25 @@ ModelMeta LoadModelMeta(const std::string& meta_json_path) {
     m.vocoder.stream_mel_first_chunk = v.at("stream_mel_first_chunk").as_i32();
     m.vocoder.stream_mel_chunk = v.at("stream_mel_chunk").as_i32();
   }
+
+  if (root.has("quantization") && root.at("quantization").type == JsonVal::kObj) {
+    const auto& q = root.at("quantization");
+    if (q.has("scheme") && q.at("scheme").type == JsonVal::kStr) {
+      m.quantization.scheme = q.at("scheme").str;
+    }
+    if (q.has("qad") && q.at("qad").type == JsonVal::kBool) {
+      m.quantization.qad = q.at("qad").b;
+    }
+    if (q.has("weight_type") && q.at("weight_type").type == JsonVal::kStr) {
+      m.quantization.weight_type = q.at("weight_type").str;
+    }
+    if (q.has("activation_type") && q.at("activation_type").type == JsonVal::kStr) {
+      m.quantization.activation_type = q.at("activation_type").str;
+    }
+    if (q.has("suffix") && q.at("suffix").type == JsonVal::kStr) {
+      m.quantization.suffix = q.at("suffix").str;
+    }
+  }
   return m;
 }
 

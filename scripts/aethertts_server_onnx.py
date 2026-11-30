@@ -49,8 +49,29 @@ from scripts.infer_onnx import AetherONNXOfflineEngine, AetherONNXStreamingEngin
 
 MODEL_STEMS = {"streaming": ("text_step", "frame_step", "vocoder_step"), "offline": ("acoustic", "vocoder")}
 BACKEND_LABELS = {"streaming": "ONNX 三段流式", "offline": "ONNX 离线两段式", "pytorch": "PyTorch"}
-PRECISIONS = ("int8", "fp32")
-SUFFIX = {"int8": ".int8.onnx", "fp32": ".onnx"}
+QUANT_SUFFIXES = (".w8a32.onnx", ".int8.onnx")
+
+
+def _quant_precision_id(meta: dict, onnx_dir: Path, mode: str) -> str:
+    q_meta = meta.get("quantization") or {}
+    scheme = str(q_meta.get("scheme", "")).lower()
+    is_qad = bool(q_meta.get("qad", False))
+    has_w8_file = any((onnx_dir / f"{stem}.w8a32.onnx").exists() for stem in MODEL_STEMS[mode])
+    if scheme == "w8a32" or has_w8_file:
+        return "w8a32_qad" if is_qad else "w8a32"
+    return "int8"
+
+
+def _has_quant_models(onnx_dir: Path, mode: str) -> bool:
+    return all(any((onnx_dir / f"{stem}{suf}").exists() for suf in QUANT_SUFFIXES) for stem in MODEL_STEMS[mode])
+
+
+def _has_fp32_models(onnx_dir: Path, mode: str) -> bool:
+    return all((onnx_dir / f"{stem}.onnx").exists() for stem in MODEL_STEMS[mode])
+
+
+def _fmt_precision(precision: str) -> str:
+    return precision.replace("_", "-").upper()
 
 
 class OnnxEngine:
@@ -109,11 +130,19 @@ class SelectableEngine:
 
         self.backends = []  # 每项 {"id", "label", "precisions": [...]}，顺序即推荐顺序
         for mode in ("streaming", "offline"):
-            precs = [p for p in PRECISIONS if all((self.onnx_dir / f"{stem}{SUFFIX[p]}").exists() for stem in MODEL_STEMS[mode])]
+            precs = []
+            if _has_quant_models(self.onnx_dir, mode):
+                precs.append(_quant_precision_id(meta, self.onnx_dir, mode))
+            if _has_fp32_models(self.onnx_dir, mode):
+                precs.append("fp32")
             if precs:
                 self.backends.append({"id": mode, "label": BACKEND_LABELS[mode], "precisions": precs})
         if with_pytorch:
-            self.backends.append({"id": "pytorch", "label": BACKEND_LABELS["pytorch"], "precisions": ["fp32"]})
+            pt_precs = ["fp32"]
+            qad_root = Path(pytorch_root).expanduser().resolve() / "qad_w8a32"
+            if (qad_root / "acoustic_qad_w8a32.pt").exists() or (qad_root / "vocoder_qad_w8a32.pt").exists():
+                pt_precs.insert(0, "w8a32_qad")
+            self.backends.append({"id": "pytorch", "label": BACKEND_LABELS["pytorch"], "precisions": pt_precs})
         by_id = {b["id"]: b for b in self.backends}
         if not by_id:
             raise FileNotFoundError(
@@ -121,13 +150,16 @@ class SelectableEngine:
                 + f"\n       请先运行 python scripts/export_onnx.py --out-dir {self.onnx_dir}"
             )
         if default_backend not in by_id:
-            need = ", ".join(f"{stem}{SUFFIX[p]}" for stem in MODEL_STEMS[default_backend] for p in PRECISIONS)
+            need = ", ".join(f"{stem}[.int8].onnx" for stem in MODEL_STEMS[default_backend])
             raise FileNotFoundError(f"{self.onnx_dir} 下没有 {BACKEND_LABELS[default_backend]} 所需的模型: {need}")
-        if default_precision != "auto" and default_precision not in by_id[default_backend]["precisions"]:
-            need = ", ".join(f"{stem}{SUFFIX[default_precision]}" for stem in MODEL_STEMS[default_backend])
-            raise FileNotFoundError(f"{self.onnx_dir} 下没有 {BACKEND_LABELS[default_backend]} 的 {default_precision.upper()} 模型: {need}"
-                                   f"\n       请先运行 python scripts/export_onnx.py --out-dir {self.onnx_dir} --quantize-int8，或改用 --precision auto")
-        self.default = {"backend": default_backend, "precision": self._auto_precision(by_id[default_backend]) if default_precision == "auto" else default_precision}
+        resolved_def_prec = self._resolve_precision(by_id[default_backend], default_precision)
+        if resolved_def_prec is None:
+            raise FileNotFoundError(
+                f"{self.onnx_dir} 下没有 {BACKEND_LABELS[default_backend]} 的 {default_precision.upper()} 模型"
+                f"（可选: {', '.join(by_id[default_backend]['precisions'])}）"
+                f"\n       请先运行 python scripts/export_onnx.py --out-dir {self.onnx_dir}，或改用 --precision auto"
+            )
+        self.default = {"backend": default_backend, "precision": resolved_def_prec}
         self._cache, self._lock = {}, threading.Lock()
         default_label = self.label(self.default["backend"], self.default["precision"])
         self.info = {
@@ -137,11 +169,24 @@ class SelectableEngine:
         }
 
     @staticmethod
-    def _auto_precision(backend: dict) -> str:
-        return "int8" if "int8" in backend["precisions"] else backend["precisions"][0]
+    def _resolve_precision(backend: dict, requested: str):
+        precs = backend["precisions"]
+        if requested == "auto":
+            for cand in ("w8a32_qad", "w8a32", "int8"):
+                if cand in precs:
+                    return cand
+            return precs[0]
+        if requested in precs:
+            return requested
+        # 兼容别名：请求 int8 / w8a32 / w8a32_qad 时匹配当前目录导出的量化档
+        if requested in ("int8", "w8a32", "w8a32_qad"):
+            for cand in ("w8a32_qad", "w8a32", "int8"):
+                if cand in precs:
+                    return cand
+        return None
 
     def label(self, backend: str, precision: str) -> str:
-        return f"{precision.upper()} · {BACKEND_LABELS[backend]}"
+        return f"{_fmt_precision(precision)} · {BACKEND_LABELS[backend]}"
 
     def select(self, backend: str = None, precision: str = None):
         """返回 (engine, 标签)。缺省项取服务默认值；未知或未导出的组合抛 ValueError。"""
@@ -149,10 +194,11 @@ class SelectableEngine:
         backend = backend or self.default["backend"]
         if backend not in by_id:
             raise ValueError(f"未知后端: {backend}（可选: {', '.join(by_id)}）")
-        precision = precision or (self.default["precision"] if backend == self.default["backend"] else by_id[backend]["precisions"][0])
-        if precision not in by_id[backend]["precisions"]:
-            raise ValueError(f"{BACKEND_LABELS[backend]} 不支持精度 {precision}（可选: {', '.join(by_id[backend]['precisions'])}）")
-        return self._load(backend, precision), self.label(backend, precision)
+        req_prec = precision or (self.default["precision"] if backend == self.default["backend"] else by_id[backend]["precisions"][0])
+        resolved = self._resolve_precision(by_id[backend], req_prec)
+        if resolved is None:
+            raise ValueError(f"{BACKEND_LABELS[backend]} 不支持精度 {req_prec}（可选: {', '.join(by_id[backend]['precisions'])}）")
+        return self._load(backend, resolved), self.label(backend, resolved)
 
     def _load(self, backend: str, precision: str):
         with self._lock:  # 并发的首次请求只加载一次
@@ -160,11 +206,16 @@ class SelectableEngine:
                 if backend == "pytorch":
                     try:
                         from scripts.aethertts_infer import AetherTTS  # 只在真的选中 PyTorch 后端时才 import torch
-                        engine = AetherTTS(root=self.pytorch_root, device=self.pytorch_device)
+                        engine = AetherTTS(
+                            root=self.pytorch_root,
+                            device=self.pytorch_device,
+                            prefer_qad=(precision == "w8a32_qad"),
+                        )
                     except (ImportError, FileNotFoundError, RuntimeError) as e:
                         raise RuntimeError(f"加载 PyTorch 后端失败（--pytorch-root {self.pytorch_root}）: {e}") from e
                 else:
-                    engine = OnnxEngine(self.onnx_dir, mode=backend, use_int8=(precision == "int8"), num_threads=self.num_threads)
+                    use_quant = precision in ("w8a32_qad", "w8a32", "int8")
+                    engine = OnnxEngine(self.onnx_dir, mode=backend, use_int8=use_quant, num_threads=self.num_threads)
                 engine.warmup()
                 self._cache[(backend, precision)] = engine
             return self._cache[(backend, precision)]
@@ -174,15 +225,15 @@ class SelectableEngine:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="AetherTTS (a9) web demo server (ONNX Runtime, no PyTorch): text -> streaming speech.")
+    ap = argparse.ArgumentParser(description="AetherTTS web demo server (ONNX Runtime W8A32 QAD, no PyTorch): text -> streaming speech.")
     tts_http.add_common_args(ap, port=8001)
     ap.add_argument("--onnx-dir", default="./onnx_export", help="export_onnx.py 的输出目录 (含 .onnx 与 onnx_meta.json).")
     ap.add_argument("--mode", default="streaming", choices=list(MODEL_STEMS), help="默认后端: streaming 三段式流式 (默认) / offline 离线两段式.")
     ap.add_argument("--threads", type=int, default=2, help="ONNX Runtime CPU 线程数 (默认 2，与嵌入式目标一致).")
-    ap.add_argument("--precision", default="auto", choices=["auto", "int8", "fp32"],
-                    help="默认精度: auto 有 INT8 模型就用 INT8 否则 FP32 (默认); int8 / fp32 强制指定，缺文件直接报错.")
+    ap.add_argument("--precision", default="auto", choices=["auto", "w8a32_qad", "w8a32", "int8", "fp32"],
+                    help="默认精度: auto 优先 W8A32-QAD/W8A32/INT8 否则 FP32 (默认); 也可显式指定 w8a32 / int8 / fp32.")
     ap.add_argument("--with-pytorch", action="store_true", help="额外提供 PyTorch 后端用于对比（选中时才加载 torch）.")
-    ap.add_argument("--pytorch-root", default="./aethertts_exp", help="PyTorch 后端读取的 checkpoint 目录 (runs / vocoder).")
+    ap.add_argument("--pytorch-root", default="./aethertts_exp", help="PyTorch 后端读取的 checkpoint 目录 (runs / vocoder / qad_w8a32).")
     ap.add_argument("--pytorch-device", default=None, help="PyTorch 后端的设备: cuda / cpu (默认有 CUDA 则用 CUDA).")
     args = ap.parse_args()
 

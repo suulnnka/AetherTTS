@@ -35,6 +35,14 @@ struct VocoderStreamConfig {
   int32_t stream_mel_chunk = 16;
 };
 
+struct QuantizationMeta {
+  std::string scheme;           // "w8a32", "dynamic_balanced", etc. (empty if FP32/legacy)
+  bool qad = false;             // true when exported from QAD checkpoints
+  std::string weight_type;      // e.g. "int8_sym_per_channel"
+  std::string activation_type;  // e.g. "fp32"
+  std::string suffix = ".int8.onnx";
+};
+
 struct ModelMeta {
   int32_t sample_rate = 24000;
   int32_t n_fft = 1024;
@@ -45,6 +53,7 @@ struct ModelMeta {
   AcousticStreamConfig acoustic;
   VocoderStreamConfig vocoder;
   bool has_vocoder = false;
+  QuantizationMeta quantization;
 };
 
 // Loads and parses onnx_meta.json with zero external JSON dependencies.

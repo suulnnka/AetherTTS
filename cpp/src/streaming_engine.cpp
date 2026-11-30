@@ -17,11 +17,18 @@ constexpr double kPi = 3.14159265358979323846;
 
 namespace fs = std::filesystem;
 
+bool EndsWith(const std::string& s, const std::string& suf) {
+  return s.size() >= suf.size() &&
+         s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
 std::string ResolveModelPath(const std::string& dir,
                              const std::string& stem,
                              bool use_int8) {
   fs::path base(dir);
   if (use_int8) {
+    fs::path w8_p = base / (stem + ".w8a32.onnx");
+    if (fs::exists(w8_p)) return w8_p.string();
     fs::path int8_p = base / (stem + ".int8.onnx");
     if (fs::exists(int8_p)) return int8_p.string();
   }
@@ -262,26 +269,43 @@ AetherEngine::AetherEngine(const EngineOptions& opts)
                             : opts.lexicon_dir;
   frontend_.Load(meta_.vocab, lex_dir);
 
+  std::string text_path = ResolveModelPath(opts.model_dir, "text_step", opts.use_int8);
+  std::string frame_path = ResolveModelPath(opts.model_dir, "frame_step", opts.use_int8);
+  std::string voc_path;
+  if (meta_.has_vocoder) {
+    voc_path = ResolveModelPath(opts.model_dir, "vocoder_step", opts.use_int8);
+  }
+
+  bool loaded_quant = EndsWith(text_path, ".int8.onnx") || EndsWith(text_path, ".w8a32.onnx");
+  bool is_w8a32 = loaded_quant && (meta_.quantization.scheme == "w8a32" ||
+                                   EndsWith(text_path, ".w8a32.onnx"));
+  if (is_w8a32) {
+    quantization_scheme_ = meta_.quantization.qad ? "w8a32_qad" : "w8a32";
+  } else if (loaded_quant) {
+    quantization_scheme_ = "int8";
+  } else {
+    quantization_scheme_ = "fp32";
+  }
+
   Ort::SessionOptions sess_opts;
   int32_t threads = opts.num_threads > 0 ? opts.num_threads : 2;
   sess_opts.SetIntraOpNumThreads(threads);
   sess_opts.SetInterOpNumThreads(1);
   sess_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+  if (is_w8a32) {
+    // Enable ORT constant-folding of DequantizeLinear(const_int8) into fused FP32 kernels.
+    sess_opts.AddConfigEntry("session.disable_quant_qdq", "1");
+  }
 
-  auto load_sess = [&](const std::string& stem) {
-    std::string p = ResolveModelPath(opts.model_dir, stem, opts.use_int8);
-    return std::make_unique<Ort::Session>(impl_->env, p.c_str(), sess_opts);
-  };
-
-  impl_->text_sess = load_sess("text_step");
-  impl_->frame_sess = load_sess("frame_step");
+  impl_->text_sess = std::make_unique<Ort::Session>(impl_->env, text_path.c_str(), sess_opts);
+  impl_->frame_sess = std::make_unique<Ort::Session>(impl_->env, frame_path.c_str(), sess_opts);
   impl_->text_in_names = GetInputNames(*impl_->text_sess);
   impl_->text_out_names = GetOutputNames(*impl_->text_sess);
   impl_->frame_in_names = GetInputNames(*impl_->frame_sess);
   impl_->frame_out_names = GetOutputNames(*impl_->frame_sess);
 
   if (meta_.has_vocoder) {
-    impl_->voc_sess = load_sess("vocoder_step");
+    impl_->voc_sess = std::make_unique<Ort::Session>(impl_->env, voc_path.c_str(), sess_opts);
     impl_->voc_in_names = GetInputNames(*impl_->voc_sess);
     impl_->voc_out_names = GetOutputNames(*impl_->voc_sess);
   }

@@ -77,7 +77,8 @@ void PrintUsage(const char* prog) {
             << "  --out <path.wav>       Output 24kHz WAV path (default: out_cpp.wav)\n"
             << "  --speed <float>        Speech speed multiplier (default: 1.0)\n"
             << "  --threads <int>        CPU threads (default: 2)\n"
-            << "  --fp32                 Use FP32 models instead of INT8\n"
+            << "  --w8a32 / --int8       Prefer W8A32 / INT8 quantized models (default)\n"
+            << "  --fp32                 Use FP32 models instead of W8A32 / INT8\n"
             << "  --stream-chars <int>   Simulate LLM streaming by pushing N UTF-8 chars per step (0=all at once)\n";
 }
 
@@ -102,6 +103,7 @@ int main(int argc, char** argv) {
     else if (arg == "--speed" && i + 1 < argc) speed = std::stof(argv[++i]);
     else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
     else if (arg == "--fp32") use_int8 = 0;
+    else if (arg == "--int8" || arg == "--w8a32") use_int8 = 1;
     else if (arg == "--stream-chars" && i + 1 < argc) stream_chars = std::stoi(argv[++i]);
     else if (arg == "-h" || arg == "--help") {
       PrintUsage(argv[0]);
@@ -165,6 +167,7 @@ int main(int argc, char** argv) {
   AetherTtsStreamStats stats{};
   AetherTtsStreamGetStats(stream, &stats);
   int32_t sr = AetherTtsGetSampleRate(engine);
+  const char* q_scheme = AetherTtsGetQuantizationScheme(engine);
 
   if (!WriteWav16(out_path, ctx.wav, sr)) {
     std::cerr << "[Error] Failed to write WAV: " << out_path << "\n";
@@ -174,7 +177,8 @@ int main(int argc, char** argv) {
   double audio_sec = std::max(static_cast<double>(ctx.wav.size()) / sr, 1e-6);
   double rtf = (stats.total_ms / 1000.0) / audio_sec;
 
-  std::cout << "[C++ Streaming ONNX] phonemes=" << stats.total_phonemes
+  std::cout << "[C++ Streaming ONNX | " << (q_scheme ? q_scheme : "fp32")
+            << "] phonemes=" << stats.total_phonemes
             << " | frames=" << stats.total_frames
             << " | chunks=" << ctx.n_chunks
             << " | audio=" << audio_sec << "s"

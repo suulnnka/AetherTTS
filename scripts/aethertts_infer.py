@@ -72,13 +72,17 @@ def _torch_load(path: Path):
         return torch.load(path, map_location="cpu", weights_only=False)
 
 
-def find_acoustic_ckpt(root, explicit: str = "") -> Path:
-    """声学 checkpoint：runs/*/best.pt（无则 latest.pt），多个时取最近写入的一个。"""
+def find_acoustic_ckpt(root, explicit: str = "", prefer_qad: bool = False) -> Path:
+    """声学 checkpoint：prefer_qad 时优先 qad_w8a32/acoustic_qad_w8a32.pt，否则 runs/*/best.pt（无则 latest.pt）。"""
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"声学 checkpoint 不存在: {p}")
         return p
+    if prefer_qad:
+        qad_p = Path(root).expanduser().resolve() / "qad_w8a32" / "acoustic_qad_w8a32.pt"
+        if qad_p.exists():
+            return qad_p
     runs_dir = Path(root).expanduser().resolve() / "runs"
     cands = []
     for run_dir in sorted(runs_dir.glob("*")) if runs_dir.exists() else []:
@@ -91,13 +95,17 @@ def find_acoustic_ckpt(root, explicit: str = "") -> Path:
     return max(cands, key=lambda p: p.stat().st_mtime)
 
 
-def find_vocoder_ckpt(root, ck: dict, explicit: str = "") -> Path:
-    """与声学 checkpoint 配套的声码器：vocoder/causal_vocos_lite_<run_suffix>_L<vocoder_lookahead>/final.pt（无则 latest.pt）。"""
+def find_vocoder_ckpt(root, ck: dict, explicit: str = "", prefer_qad: bool = False) -> Path:
+    """与声学 checkpoint 配套的声码器：prefer_qad 时优先 qad_w8a32/vocoder_qad_w8a32.pt，否则 vocoder/*/final.pt。"""
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"声码器 checkpoint 不存在: {p}")
         return p
+    if prefer_qad:
+        qad_p = Path(root).expanduser().resolve() / "qad_w8a32" / "vocoder_qad_w8a32.pt"
+        if qad_p.exists():
+            return qad_p
     cfg = ck["cfg"]
     run_suffix = cfg.get("run_suffix") or f"{cfg['dataset_source']}_{cfg['profile']}_{ck.get('arch_tag', '')}"
     voc_dir = Path(root).expanduser().resolve() / "vocoder" / f"causal_vocos_lite_{run_suffix}_L{cfg['vocoder_lookahead']}"
@@ -188,11 +196,19 @@ class StreamSession:
 class AetherTTS:
     """文本 -> 波形。synthesize() 为整句离线；stream() / open_stream() 为流式（与离线输出数值一致）。"""
 
-    def __init__(self, root="./aethertts_exp", device=None, acoustic_ckpt=None, vocoder_ckpt=None):
+    def __init__(
+        self,
+        root="./aethertts_exp",
+        device=None,
+        acoustic_ckpt=None,
+        vocoder_ckpt=None,
+        prefer_qad: bool = False,
+        simulate_w8a32: bool = False,
+    ):
         root = Path(root).expanduser().resolve()
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-        ac_path = find_acoustic_ckpt(root, acoustic_ckpt)
+        ac_path = find_acoustic_ckpt(root, acoustic_ckpt, prefer_qad=prefer_qad)
         ck = _torch_load(ac_path)
         cfg = ck["cfg"]
         if list(ck["vocab"]) != lib.FRONTEND.vocab:
@@ -212,13 +228,16 @@ class AetherTTS:
             swa_window=cfg["swa_window"], chunk_size=cfg["chunk_attn_size"],
             frame_lookahead=cfg["frame_lookahead"], dropout=cfg["dropout_acoustic"],
         )
-        self.acoustic.load_state_dict(ck["model"])
+        ac_sd = ck["model"]
+        if bool(ck.get("inference_only", False)) or not any(k.startswith("aligner.") for k in ac_sd):
+            self.acoustic = self.acoustic.export_inference_copy()
+        self.acoustic.load_state_dict(ac_sd, strict=True)
 
-        self.vocoder_path = find_vocoder_ckpt(root, ck, vocoder_ckpt)
-        voc_sd = _torch_load(self.vocoder_path)
-        voc_arch = voc_sd.get("arch_tag") if isinstance(voc_sd, dict) else None
-        if "voc" in voc_sd:  # latest.pt 是含优化器 / 判别器状态的训练断点
-            voc_sd = voc_sd["voc"]
+        self.vocoder_path = find_vocoder_ckpt(root, ck, vocoder_ckpt, prefer_qad=prefer_qad)
+        voc_raw = _torch_load(self.vocoder_path)
+        voc_arch = voc_raw.get("arch_tag") if isinstance(voc_raw, dict) else None
+        voc_qmeta = voc_raw.get("quantization") if isinstance(voc_raw, dict) else None
+        voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
         is_legacy_a9 = (voc_arch == "a9") or (self.arch_tag == "a9") or ("_a9" in self.vocoder_path.parent.name.lower() and "_a10" not in self.vocoder_path.parent.name.lower())
         n_harm = 24 if is_legacy_a9 else int(cfg.get("vocoder_n_harmonics", 48))
         use_chirp = False if is_legacy_a9 else bool(cfg.get("vocoder_chirp", True))
@@ -228,6 +247,19 @@ class AetherTTS:
             n_harmonics=n_harm, use_chirp=use_chirp,
         )
         self.vocoder.load_state_dict(voc_sd)  # 含 mel_mean / mel_std 缓冲
+
+        ac_qmeta = ck.get("quantization") if isinstance(ck, dict) else None
+        is_qad = bool((isinstance(ac_qmeta, dict) and ac_qmeta.get("qad")) or (isinstance(voc_qmeta, dict) and voc_qmeta.get("qad")))
+        if simulate_w8a32:
+            from scripts.w8a32_quant import snap_model_w8a32_
+
+            snap_model_w8a32_(self.acoustic)
+            snap_model_w8a32_(self.vocoder)
+            self.quantization_label = "W8A32-QAD" if is_qad else "W8A32"
+        elif is_qad:
+            self.quantization_label = "W8A32-QAD"
+        else:
+            self.quantization_label = "FP32"
 
         self.acoustic.to(self.device).eval()
         self.vocoder.to(self.device).eval()
@@ -268,13 +300,15 @@ class AetherTTS:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="AetherTTS (a9) inference: text -> wav.")
+    ap = argparse.ArgumentParser(description="AetherTTS inference (supports FP32 / W8A32 QAD): text -> wav.")
     ap.add_argument("--text", help="要合成的文本（中英混读均可；#1/#2/#3 可手工标注韵律边界）.")
     ap.add_argument("--out", default="aethertts_out.wav", help="输出 wav 路径 (default: aethertts_out.wav).")
-    ap.add_argument("--root", default="./aethertts_exp", help="训练产物目录 (datasets / runs / vocoder).")
+    ap.add_argument("--root", default="./aethertts_exp", help="训练产物目录 (datasets / runs / vocoder / qad_w8a32).")
     ap.add_argument("--device", default=None, help="cuda / cpu (默认有 CUDA 则用 CUDA).")
     ap.add_argument("--acoustic-ckpt", default=None, help="声学 checkpoint (默认自动发现最新 best.pt).")
     ap.add_argument("--vocoder-ckpt", default=None, help="声码器 checkpoint (默认自动匹配配套 final.pt).")
+    ap.add_argument("--qad", action="store_true", help="优先加载 <root>/qad_w8a32/ 下的 W8A32 QAD 权重.")
+    ap.add_argument("--w8a32", action="store_true", help="在 PyTorch 推理前原位模拟 W8A32 逐通道 INT8 舍入.")
     ap.add_argument("--speed", type=float, default=1.0, help="语速倍率 (>1 更快).")
     ap.add_argument("--stream", action="store_true", help="走流式路径并打印首包延迟 / RTF.")
     ap.add_argument("--list", action="store_true", help="列出可用 checkpoint 后退出.")
@@ -288,12 +322,25 @@ def main():
                          for fn in fns if (d / fn).exists()]
                 if found:
                     print(f"{sub}/{d.name}: {', '.join(found)}")
+        qad_dir = root / "qad_w8a32"
+        if qad_dir.exists():
+            qad_found = [f"{fn} ({time.strftime('%Y-%m-%d %H:%M', time.localtime((qad_dir / fn).stat().st_mtime))})"
+                         for fn in ("acoustic_qad_w8a32.pt", "vocoder_qad_w8a32.pt") if (qad_dir / fn).exists()]
+            if qad_found:
+                print(f"qad_w8a32: {', '.join(qad_found)}")
         return
     if not args.text:
         ap.error("需要 --text（或用 --list 查看 checkpoint）")
 
-    tts = AetherTTS(root=args.root, device=args.device, acoustic_ckpt=args.acoustic_ckpt, vocoder_ckpt=args.vocoder_ckpt)
-    print(f"[Load] arch={tts.arch_tag} step={tts.step} | device={tts.device}\n"
+    tts = AetherTTS(
+        root=args.root,
+        device=args.device,
+        acoustic_ckpt=args.acoustic_ckpt,
+        vocoder_ckpt=args.vocoder_ckpt,
+        prefer_qad=args.qad,
+        simulate_w8a32=args.w8a32,
+    )
+    print(f"[Load] arch={tts.arch_tag} quant={tts.quantization_label} step={tts.step} | device={tts.device}\n"
           f"       acoustic: {tts.acoustic_path}\n       vocoder : {tts.vocoder_path}")
     tts.warmup()  # 计时不含前端词典加载 / 设备内核预热等一次性冷启动
 
@@ -313,7 +360,7 @@ def main():
     wav = np.clip(wav, -1.0, 1.0)
     sf.write(args.out, wav, tts.sample_rate)
     dur = len(wav) / tts.sample_rate
-    print(f"[Saved] {args.out} | 时长 {dur:.2f} s | 合成耗时 {elapsed * 1000:.0f} ms (RTF {elapsed / max(dur, 1e-6):.3f})")
+    print(f"[Saved] {args.out} | quant={tts.quantization_label} | 时长 {dur:.2f} s | 合成耗时 {elapsed * 1000:.0f} ms (RTF {elapsed / max(dur, 1e-6):.3f})")
 
 
 if __name__ == "__main__":

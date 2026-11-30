@@ -299,16 +299,17 @@
     ui.optBackend.hidden = opts.backends.length < 2;                      // 只有一种选择时不必显示
     ui.optPrecision.hidden = !opts.backends.some((b) => b.precisions.length > 1);
   }
+  function fmtPrec(p) { return p.replace(/_/g, '-').toUpperCase(); }
   function syncPrecision(selected) {
     const cur = options.backends.find((b) => b.id === ui.backend.value);
     const keep = selected || ui.precision.value;
-    ui.precision.replaceChildren(...cur.precisions.map((p) => Object.assign(document.createElement('option'), { value: p, textContent: p.toUpperCase() })));
+    ui.precision.replaceChildren(...cur.precisions.map((p) => Object.assign(document.createElement('option'), { value: p, textContent: fmtPrec(p) })));
     ui.precision.value = cur.precisions.includes(keep) ? keep : cur.precisions[0];
   }
   function selection() {  // 当前下拉框选中的组合；服务不支持选择时返回 null
     if (!options) return null;
     const b = options.backends.find((x) => x.id === ui.backend.value);
-    return { backend: b.id, precision: ui.precision.value, label: `${ui.precision.value.toUpperCase()} · ${b.label}` };
+    return { backend: b.id, precision: ui.precision.value, label: `${fmtPrec(ui.precision.value)} · ${b.label}` };
   }
 
   function tick() {  // 忙碌期间的滚动状态 + 电平条 + 字数

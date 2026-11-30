@@ -203,6 +203,10 @@ void TestEndToEndOnnxStreaming(const std::string& model_dir) {
 
   const std::string text = "你好，请问今天北京银行的行长一会儿见吗？";
 
+  const char* q_scheme = AetherTtsGetQuantizationScheme(engine);
+  CHECK(q_scheme != nullptr && std::string(q_scheme).size() > 0);
+  std::cout << "  [Info] Active C++ quantization scheme: " << q_scheme << "\n";
+
   AetherTtsAudio* oneshot = AetherTtsSynthesize(engine, text.c_str(), 1.0f);
   CHECK(oneshot != nullptr && oneshot->n_samples > 24000);
 

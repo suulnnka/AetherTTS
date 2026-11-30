@@ -42,13 +42,26 @@ def main():
     ap.add_argument("--device", default=None, help="cuda / cpu (默认有 CUDA 则用 CUDA).")
     ap.add_argument("--acoustic-ckpt", default=None, help="声学 checkpoint (默认自动发现最新 best.pt).")
     ap.add_argument("--vocoder-ckpt", default=None, help="声码器 checkpoint (默认自动匹配配套 final.pt).")
+    ap.add_argument("--qad", action="store_true", help="优先加载 <root>/qad_w8a32/ 下的 W8A32 QAD 权重.")
+    ap.add_argument("--w8a32", action="store_true", help="在 PyTorch 推理前原位模拟 W8A32 逐通道 INT8 舍入.")
     args = ap.parse_args()
 
-    tts = AetherTTS(root=args.root, device=args.device, acoustic_ckpt=args.acoustic_ckpt, vocoder_ckpt=args.vocoder_ckpt)
+    tts = AetherTTS(
+        root=args.root,
+        device=args.device,
+        acoustic_ckpt=args.acoustic_ckpt,
+        vocoder_ckpt=args.vocoder_ckpt,
+        prefer_qad=args.qad,
+        simulate_w8a32=args.w8a32,
+    )
     tts.warmup()  # 首个请求不再承担词典加载 / 设备内核预热
-    tts.info = {"arch_tag": tts.arch_tag, "device": str(tts.device), "backend": f"PyTorch {torch.__version__}"}
+    tts.info = {
+        "arch_tag": tts.arch_tag,
+        "device": str(tts.device),
+        "backend": f"PyTorch {torch.__version__} · {tts.quantization_label}",
+    }
     print(
-        f"[Load] arch={tts.arch_tag} | backend=PyTorch {torch.__version__} | device={tts.device} | {tts.sample_rate} Hz\n"
+        f"[Load] arch={tts.arch_tag} | quant={tts.quantization_label} | backend=PyTorch {torch.__version__} | device={tts.device} | {tts.sample_rate} Hz\n"
         f"       acoustic: {tts.acoustic_path}\n       vocoder : {tts.vocoder_path}",
         flush=True,
     )

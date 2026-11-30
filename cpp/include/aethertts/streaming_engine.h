@@ -70,6 +70,7 @@ class AetherEngine {
 
   const ModelMeta& meta() const { return meta_; }
   const LexiconFrontend& frontend() const { return frontend_; }
+  const std::string& quantization_scheme() const { return quantization_scheme_; }
 
   std::vector<float> Synthesize(const std::string& utf8_text,
                                 float speed = 1.0f) const;
@@ -80,6 +81,7 @@ class AetherEngine {
  private:
   ModelMeta meta_;
   LexiconFrontend frontend_;
+  std::string quantization_scheme_ = "fp32";
   std::unique_ptr<Impl> impl_;
 };
 

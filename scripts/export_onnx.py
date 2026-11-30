@@ -51,17 +51,34 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import aethertts_lib as lib
 from scripts.text_frontend import BilingualPhonemeFrontend as PureTextFrontend
+from scripts.w8a32_quant import (
+    W8A32_MIN_NUMEL,
+    W8A32_SCHEME,
+    configure_ort_session_options_for_w8a32,
+    quantize_onnx_w8a32,
+)
 
 
 # ==============================================================================
 # 1. Checkpoint 自动发现与加载
 # ==============================================================================
-def find_acoustic_ckpt(root: Path, model_name: str, profile: str, dataset: str, explicit: str = "") -> Path:
+def find_acoustic_ckpt(
+    root: Path,
+    model_name: str,
+    profile: str,
+    dataset: str,
+    explicit: str = "",
+    prefer_qad: bool = False,
+) -> Path:
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"指定的声学 checkpoint 不存在: {p}")
         return p
+    if prefer_qad:
+        qad_cand = root / "qad_w8a32" / "acoustic_qad_w8a32.pt"
+        if qad_cand.exists():
+            return qad_cand
     runs_dir = root / "runs"
     cands = []
     if runs_dir.exists():
@@ -85,12 +102,22 @@ def find_acoustic_ckpt(root: Path, model_name: str, profile: str, dataset: str, 
     )
 
 
-def find_vocoder_ckpt(root: Path, profile: str, dataset: str, explicit: str = ""):
+def find_vocoder_ckpt(
+    root: Path,
+    profile: str,
+    dataset: str,
+    explicit: str = "",
+    prefer_qad: bool = False,
+):
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"指定的声码器 checkpoint 不存在: {p}")
         return p
+    if prefer_qad:
+        qad_cand = root / "qad_w8a32" / "vocoder_qad_w8a32.pt"
+        if qad_cand.exists():
+            return qad_cand
     voc_dir = root / "vocoder"
     if not voc_dir.exists():
         return None
@@ -133,9 +160,18 @@ def load_acoustic_model(ckpt_path: Path):
         dropout=float(cfg.get("dropout_acoustic", 0.0)),
     )
     state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-    model.load_state_dict(state_dict, strict=True)
-    # 剥离仅训练期使用的 aligner 与中层深监督头
-    model = model.export_inference_copy().float().eval()
+    is_inference_only = (
+        (isinstance(ckpt, dict) and bool(ckpt.get("inference_only", False)))
+        or not any(k.startswith("aligner.") for k in state_dict)
+    )
+    if is_inference_only:
+        model = model.export_inference_copy()
+        model.load_state_dict(state_dict, strict=True)
+    else:
+        model.load_state_dict(state_dict, strict=True)
+        # 剥离仅训练期使用的 aligner 与中层深监督头
+        model = model.export_inference_copy()
+    model = model.float().eval()
     return model, cfg, stats, list(vocab), ckpt
 
 
@@ -180,6 +216,7 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
         use_chirp=use_chirp,
     )
     voc.load_state_dict(sd, strict=True)
+    voc._aethertts_quant_meta = raw.get("quantization") if isinstance(raw, dict) else None
     return voc.float().eval()
 
 
@@ -903,20 +940,46 @@ def _export_onnx(
     print(f"  [Export] {out_path.name:20s} | opset={eff_opset} | {size_mb:6.2f} MB -> {out_path}")
 
 
-def quantize_onnx_int8(src_path: Path, int8_profile: str = "balanced") -> Path:
+def quantize_onnx_int8(
+    src_path: Path,
+    quant_mode: str = W8A32_SCHEME,
+    int8_profile: str = "",
+    min_numel: int = W8A32_MIN_NUMEL,
+    protect_head: bool = False,
+    is_qad: bool = False,
+) -> Path:
+    """量化 ONNX 模型，默认使用 W8A32（Weight-Only 对称逐通道 INT8 + FP32 算术）。
+
+    - quant_mode="w8a32"（默认）：调用 quantize_onnx_w8a32，将所有 Conv/MatMul/Gemm/Embedding 重权重
+      压缩为对称逐通道 INT8 + DequantizeLinear，算术保持 FP32（零激活离群失真、零 AVX2 饱和溢出）；
+    - quant_mode="dynamic_balanced" / "dynamic_compact"（旧版兼容）：调用 ORT quantize_dynamic。
+    """
+    eff_mode = quant_mode
+    if int8_profile in ("balanced", "compact") and quant_mode == W8A32_SCHEME:
+        eff_mode = f"dynamic_{int8_profile}"
+
+    if eff_mode == W8A32_SCHEME:
+        dst_path, st = quantize_onnx_w8a32(
+            src_path,
+            min_numel=min_numel,
+            protect_head=protect_head,
+            is_qad=is_qad,
+        )
+        tag = "W8A32-QAD" if is_qad else "W8A32"
+        print(
+            f"  [{tag:9s}] {dst_path.name:22s} | {st['dst_mb']:6.2f} MB "
+            f"(FP32 {st['src_mb']:.2f} MB, {st['compression_ratio']:.2f}x, "
+            f"quant={st['n_quantized']:2d}/{st['coverage_pct']:.1f}%, "
+            f"w_SNR={st['mean_weight_snr_db']:.1f} dB) -> {dst_path}"
+        )
+        return dst_path
+
     import onnx
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
+    legacy_profile = "compact" if eff_mode == "dynamic_compact" else "balanced"
     dst_path = src_path.with_name(src_path.stem + ".int8.onnx")
 
-    # a10 精度保护策略（基于 a9 INT8 激活离群值与 AVX2 U8S8 饱和溢出实测审计）：
-    # - 强制启用 per_channel=True 权重逐通道量化 + weight_type=QuantType.QUInt8（U8U8）：
-    #   实测在无 AVX-512 VNNI 的主流 AVX2 CPU 上，QInt8(U8S8, reduce_range=False) 会触发 vpmaddubsw 16-bit 累加饱和溢出，
-    #   导致 vocoder_SNR 从 47.0 dB 暴跌至 25.6 dB、声学时长漂移；改用 QUInt8 后零溢出、零额外体积、全平台（x86/ARM64）安全；
-    # - 保护非权重 MatMul（Cooley-Tukey FFT 与 Attention Q@K/A@V）、敏感输出头（pitch_out / iSTFT out / mel_out / proj）
-    #   及极小但高敏感的条件嵌入层（harm_source.in_proj / f0_emb / uv_emb / energy_emb / frame_phase_proj，合计 <40 KB）；
-    # - balanced 档（默认）额外保护声码器 Post-GELU pw2 极端离群层（a9 实测 Crest 高达 39.7x、激活 SNR 跌至 27.1 dB），
-    #   彻底消除 INT8 导致的 UTMOS 掉分与颗粒电音；compact 档则仍量化 pw2 以换取最小磁盘体积。
     model_proto = onnx.load(str(src_path))
     inits = {t.name for t in model_proto.graph.initializer}
     sensitive_tokens = (
@@ -930,7 +993,7 @@ def quantize_onnx_int8(src_path: Path, int8_profile: str = "balanced") -> Path:
             continue
         has_init = any(inp in inits for inp in node.input)
         is_sensitive = any(tok in node.name for tok in sensitive_tokens)
-        is_voc_outlier_pw2 = (int8_profile == "balanced") and is_vocoder_graph and ("/pw2" in node.name)
+        is_voc_outlier_pw2 = (legacy_profile == "balanced") and is_vocoder_graph and ("/pw2" in node.name)
         if (not has_init) or is_sensitive or is_voc_outlier_pw2:
             exclude.append(node.name)
 
@@ -943,19 +1006,21 @@ def quantize_onnx_int8(src_path: Path, int8_profile: str = "balanced") -> Path:
         weight_type=QuantType.QUInt8,
     )
     size_mb = dst_path.stat().st_size / (1024 * 1024)
-    print(f"  [INT8]   {dst_path.name:22s} | {size_mb:6.2f} MB (profile={int8_profile}, QUInt8 per_channel, FP32保护={len(exclude):2d}) -> {dst_path}")
+    print(f"  [INT8]   {dst_path.name:22s} | {size_mb:6.2f} MB (profile={legacy_profile}, QUInt8 per_channel, FP32保护={len(exclude):2d}) -> {dst_path}")
     return dst_path
 
 
 # ==============================================================================
 # 6. 数值一致性门禁校验（PyTorch <-> ONNX Runtime，含离线 <-> 流式交叉比对）
 # ==============================================================================
-def _ort_session(path: Path):
+def _ort_session(path: Path, is_w8a32: bool = False):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
     opts.inter_op_num_threads = 1
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    configure_ort_session_options_for_w8a32(opts, is_w8a32=is_w8a32)
     return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
@@ -1073,33 +1138,64 @@ def verify_exports(
             assert len(wav_stream) == len(wav_pt), f"流式波形长度不一致: {len(wav_stream)} vs {len(wav_pt)}"
             assert rms_err < 2e-3, f"三段流式端到端波形 RMS 偏差过大: {rms_err}"
 
-        # 4) 若已生成 INT8 模型，额外输出 INT8 vs FP32 漂移审计（同 Mel 声码器 SNR + 流式声学 Mel MAE）
+        # 4) 若已生成量化模型 (*.int8.onnx)，输出量化 vs FP32 漂移审计（同 Mel 声码器 SNR + 流式声学 Mel MAE）
         if (out_dir / "text_step.int8.onnx").exists() and (out_dir / "frame_step.int8.onnx").exists():
+            q_meta = meta.get("quantization") or {}
+            q_scheme = q_meta.get("scheme", "int8")
+            q_is_qad = bool(q_meta.get("qad", False))
+            q_label = f"{q_scheme.upper()}-QAD" if q_is_qad else q_scheme.upper()
             has_voc_q = has_voc_stream and (out_dir / "vocoder_step.int8.onnx").exists()
             eng_q = AetherONNXStreamingEngine(out_dir, use_int8=True, use_vocoder=has_voc_q, num_threads=2)
             wav_q, mel_q, st_q = eng_q.synthesize_ids(pids, lids, bids, speed=1.0)
             ml_min = min(mel_stream.shape[-1], mel_q.shape[-1])
             mel_q_mae = float(np.mean(np.abs(mel_stream[:, :, :ml_min] - mel_q[:, :, :ml_min])))
             voc_snr_str = ""
+            voc_snr = None
+            f0_cents = 0.0
+            voc_mel_l1 = 0.0
             if has_voc_q:
-                # 喂同一份 FP32 Mel 给 FP32/INT8 声码器以纯净测量声码器量化信噪比
+                # 喂同一份 FP32 Mel 给 FP32/量化 声码器以纯净测量声码器量化保真度
                 vc = meta["streaming"]["vocoder"]
                 v_kl, v_la = vc["k_left"], vc["lookahead"]
                 mel_pad = np.concatenate([np.repeat(mel_mean, v_kl, axis=2), mel_stream, np.repeat(mel_mean, v_la, axis=2)], axis=2)
                 _, _, vst_fp = engine._init_states()
                 _, _, vst_q = eng_q._init_states()
-                tf_fp, _ = engine._run_vocoder_step(mel_pad, vst_fp)
-                tf_q, _ = eng_q._run_vocoder_step(mel_pad, vst_q)
+                tf_fp, nst_fp = engine._run_vocoder_step(mel_pad, vst_fp)
+                tf_q, nst_q = eng_q._run_vocoder_step(mel_pad, vst_q)
                 sig_p = float(np.mean(tf_fp ** 2))
                 err_p = float(np.mean((tf_fp - tf_q) ** 2))
                 voc_snr = 10.0 * math.log10(sig_p / max(err_p, 1e-12))
-                voc_snr_str = f" | vocoder_SNR={voc_snr:.1f}dB"
+                f0_fp = float(np.asarray(nst_fp["prev_f0"]).reshape(-1)[0])
+                f0_q = float(np.asarray(nst_q["prev_f0"]).reshape(-1)[0])
+                f0_cents = abs(1200.0 * math.log2(max(f0_q, 1e-3) / max(f0_fp, 1e-3))) if (f0_fp > 0 and f0_q > 0) else 0.0
+                # 相位无关听感保真：对两路 OLA 波形计算 Log-Mel L1（避免 48 阶谐波微弱 F0 漂移造成波形逐点相消误报）
+                from scripts.infer_onnx import StreamingOLA
+
+                w_fp = StreamingOLA(meta["n_fft"], meta["hop_length"]).push(tf_fp, is_final=True)
+                w_q = StreamingOLA(meta["n_fft"], meta["hop_length"]).push(tf_q, is_final=True)
+                mel_fn = lib.VocosCompatibleMel(
+                    sample_rate=meta["sample_rate"], n_fft=meta["n_fft"], hop_length=meta["hop_length"], n_mels=meta["n_mels"]
+                )
+                m_fp = mel_fn(torch.from_numpy(w_fp).unsqueeze(0))
+                m_q = mel_fn(torch.from_numpy(w_q).unsqueeze(0))
+                voc_mel_l1 = float(F.l1_loss(m_q, m_fp).item())
+                voc_snr_str = f" | vocoder_SNR={voc_snr:.1f}dB, voc_mel_L1={voc_mel_l1:.4f}, f0_diff={f0_cents:.2f}c"
             print(
-                f"  [PASS] INT8 三段流式审计 | F={mel_stream.shape[-1]}/{mel_q.shape[-1]}, mel_MAE={mel_q_mae:.4f}{voc_snr_str} "
+                f"  [PASS] {q_label} 三段流式审计 | F={mel_stream.shape[-1]}/{mel_q.shape[-1]}, mel_MAE={mel_q_mae:.5f}{voc_snr_str} "
                 f"| TTFA={st_q['ttfa_ms']:.1f}ms, RTF={st_q['rtf']:.3f}"
             )
             if has_voc_q:
-                assert voc_snr >= 30.0, f"INT8 声码器信噪比过低 ({voc_snr:.1f} dB < 30.0 dB)，疑似发生量化溢出或离群失真"
+                if q_is_qad:
+                    # QAD 烘焙权重导出到 W8A32 ONNX 必须与 PyTorch QAD / FP32 图逐位等价
+                    assert voc_snr >= 60.0, f"{q_label} 导出数值未与 QAD 烘焙权重对齐 (SNR={voc_snr:.1f} dB < 60.0 dB)"
+                elif f0_cents < 0.05:
+                    # 载波基频锁定时直接门禁波形 SNR
+                    assert voc_snr >= 30.0, f"{q_label} 声码器信噪比过低 ({voc_snr:.1f} dB < 30.0 dB)，疑似发生量化溢出或离群失真"
+                else:
+                    # W8A32 PTQ 量化 pitch_conv 时，48 阶谐波会产生正常微弱相位旋转，用相位无关 Log-Mel L1 + 基频音分门禁
+                    assert voc_mel_l1 < 0.25 and f0_cents < 25.0, (
+                        f"{q_label} PTQ 声码器频谱/基频漂移过大 (voc_mel_L1={voc_mel_l1:.4f}, f0_diff={f0_cents:.2f}c)"
+                    )
 
     print("=" * 76)
     print("[Verify] 全部 ONNX 数值一致性校验通过！")
@@ -1109,13 +1205,14 @@ def verify_exports(
 # 7. 主导出流程
 # ==============================================================================
 def main():
-    ap = argparse.ArgumentParser(description="导出 AetherTTS (声学模型 + 谐波源因果声码器) 到 ONNX")
+    ap = argparse.ArgumentParser(description="导出 AetherTTS (声学模型 + 谐波源因果声码器) 到 ONNX（默认自动生成 W8A32 INT8 量化版）")
     ap.add_argument("--root", default="./aethertts_exp", help="训练产物根目录（用于自动发现 checkpoint）")
     ap.add_argument("--profile", default="standard_phase1", help="训练档位名称（如 full_quality / standard_phase1）")
     ap.add_argument("--dataset", default="bznsyp", help="数据集标识")
     ap.add_argument("--model", default="E3_chunk_attn_C4_L8", help="声学实验目录前缀")
-    ap.add_argument("--acoustic-ckpt", default="", help="手动指定声学模型 checkpoint 路径 (best.pt / latest.pt)")
-    ap.add_argument("--vocoder-ckpt", default="", help="手动指定声码器 checkpoint 路径 (final.pt / latest.pt)")
+    ap.add_argument("--acoustic-ckpt", default="", help="手动指定声学模型 checkpoint 路径 (best.pt / acoustic_qad_w8a32.pt)")
+    ap.add_argument("--vocoder-ckpt", default="", help="手动指定声码器 checkpoint 路径 (final.pt / vocoder_qad_w8a32.pt)")
+    ap.add_argument("--use-qad", action="store_true", help="优先自动发现 <root>/qad_w8a32/ 下的 QAD 烘焙权重")
     ap.add_argument("--no-acoustic", action="store_true", help="跳过声学模型导出")
     ap.add_argument("--no-vocoder", action="store_true", help="跳过声码器导出")
     ap.add_argument("--dummy", action="store_true", help="使用随机初始化的 a10 模型导出（用于无权重环境冒烟测试）")
@@ -1123,13 +1220,27 @@ def main():
     ap.add_argument("--out-dir", default="./onnx_export", help="ONNX 输出目录")
     ap.add_argument("--opset", type=int, default=None, help="指定 ONNX opset（默认 legacy=17, dynamo=18）")
     ap.add_argument("--exporter", default="auto", choices=["auto", "legacy", "dynamo"], help="PyTorch ONNX 导出后端")
-    ap.add_argument("--quantize-int8", action="store_true", help="额外生成权重 INT8 动态量化版本 (*.int8.onnx)")
+    ap.add_argument(
+        "--quantize-int8",
+        action="store_true",
+        default=True,
+        help="生成 INT8 量化版本 (*.int8.onnx，现已默认开启 W8A32；传入 --no-quantize-int8 可关闭)",
+    )
+    ap.add_argument("--no-quantize-int8", dest="quantize_int8", action="store_false", help="仅导出 FP32 ONNX，跳过 INT8 量化")
+    ap.add_argument(
+        "--quant-mode",
+        default=W8A32_SCHEME,
+        choices=[W8A32_SCHEME, "dynamic_balanced", "dynamic_compact"],
+        help="量化模式：w8a32（默认，Weight-Only 对称逐通道 INT8 + FP32 算术，零激活失真）；dynamic_balanced / dynamic_compact（旧版动态量化）",
+    )
     ap.add_argument(
         "--int8-profile",
-        default="balanced",
-        choices=["balanced", "compact"],
-        help="INT8 精度策略：balanced（默认，per-channel + 保护声码器高离群 Post-GELU pw2 层与敏感微层）；compact（最小体积，仍开启 per-channel 与敏感微层保护）",
+        default="",
+        choices=["", "w8a32", "balanced", "compact"],
+        help="旧版兼容参数（空或 w8a32 走默认 W8A32；balanced/compact 回退旧版动态量化）",
     )
+    ap.add_argument("--w8a32-min-numel", type=int, default=W8A32_MIN_NUMEL, help="W8A32 最小量化权重元素数（默认 4096）")
+    ap.add_argument("--protect-head", action="store_true", help="W8A32 模式下额外将 head.out / mel_out 保留为 FP32")
     ap.add_argument("--skip-verify", action="store_true", help="跳过导出后的 ONNX Runtime 数值等价校验")
     args = ap.parse_args()
 
@@ -1144,6 +1255,8 @@ def main():
     cfg = dict(lib.CFG)
     stats = None
     vocab = list(lib.FRONTEND.vocab)
+    ac_is_qad = False
+    voc_is_qad = False
 
     if args.dummy:
         print("[Load] --dummy 模式：初始化随机权重 AetherTTS a10 声学模型与 CausalVocosLite (48h chirp)")
@@ -1178,21 +1291,31 @@ def main():
         }
     else:
         if not args.no_acoustic:
-            ac_path = find_acoustic_ckpt(root, args.model, args.profile, args.dataset, args.acoustic_ckpt)
+            ac_path = find_acoustic_ckpt(
+                root, args.model, args.profile, args.dataset, args.acoustic_ckpt, prefer_qad=args.use_qad
+            )
             acoustic_model, ac_cfg, stats, vocab, ckpt = load_acoustic_model(ac_path)
             cfg.update(ac_cfg)
+            ac_qmeta = ckpt.get("quantization") if isinstance(ckpt, dict) else None
+            ac_is_qad = bool(isinstance(ac_qmeta, dict) and ac_qmeta.get("qad"))
+            q_tag = " [W8A32-QAD]" if ac_is_qad else ""
             print(
-                f"[Load] 声学权重: {ac_path} | backbone={acoustic_model.backbone_type} "
+                f"[Load] 声学权重{q_tag}: {ac_path} | backbone={acoustic_model.backbone_type} "
                 f"| params={lib.count_params_m(acoustic_model):.2f}M | step={ckpt.get('step')}"
             )
         if not args.no_vocoder:
-            voc_path = find_vocoder_ckpt(root, args.profile, args.dataset, args.vocoder_ckpt)
+            voc_path = find_vocoder_ckpt(
+                root, args.profile, args.dataset, args.vocoder_ckpt, prefer_qad=args.use_qad
+            )
             if voc_path is None:
                 print("[Warn] 未发现因果声码器权重 (final.pt / latest.pt)，本次仅导出声学模型。如需导出声码器请传 --vocoder-ckpt。")
             else:
                 vocoder_model = load_vocoder_model(voc_path, cfg)
+                voc_qmeta = getattr(vocoder_model, "_aethertts_quant_meta", None)
+                voc_is_qad = bool(isinstance(voc_qmeta, dict) and voc_qmeta.get("qad"))
+                q_tag = " [W8A32-QAD]" if voc_is_qad else ""
                 print(
-                    f"[Load] 声码器权重: {voc_path} | dim={vocoder_model.dim}, lookahead={vocoder_model.lookahead}, "
+                    f"[Load] 声码器权重{q_tag}: {voc_path} | dim={vocoder_model.dim}, lookahead={vocoder_model.lookahead}, "
                     f"H={vocoder_model.n_harmonics}, chirp={vocoder_model.use_chirp} | params={lib.count_params_m(vocoder_model):.2f}M"
                 )
 
@@ -1437,16 +1560,50 @@ def main():
         meta["streaming"] = stream_cfg
         meta["modes"].append("streaming")
 
-    # 写出元数据 JSON（infer_onnx.py 直接读取，无需手传任何超参）
+    # 解析实际生效的量化模式并写入 onnx_meta.json（供 Python / C++ / Web 推理端自动识别 W8A32 QAD）
+    eff_quant_mode = args.quant_mode
+    if args.int8_profile in ("balanced", "compact") and args.quant_mode == W8A32_SCHEME:
+        eff_quant_mode = f"dynamic_{args.int8_profile}"
+    any_qad = bool(
+        (acoustic_model is not None and ac_is_qad)
+        or (vocoder_model is not None and voc_is_qad)
+    )
+    if args.quantize_int8:
+        meta["quantization"] = {
+            "scheme": W8A32_SCHEME if eff_quant_mode == W8A32_SCHEME else eff_quant_mode,
+            "qad": bool(any_qad and eff_quant_mode == W8A32_SCHEME),
+            "acoustic_qad": bool(ac_is_qad and eff_quant_mode == W8A32_SCHEME),
+            "vocoder_qad": bool(voc_is_qad and eff_quant_mode == W8A32_SCHEME),
+            "weight_type": "int8_sym_per_channel" if eff_quant_mode == W8A32_SCHEME else "quint8_per_channel",
+            "activation_type": "fp32" if eff_quant_mode == W8A32_SCHEME else "uint8_dynamic",
+            "min_numel": int(args.w8a32_min_numel),
+            "protect_head": bool(args.protect_head),
+            "suffix": ".int8.onnx",
+        }
+
+    # 写出元数据 JSON（infer_onnx.py / C++ AetherEngine 直接读取，无需手传任何超参）
     meta_path = out_dir / "onnx_meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n[Meta] 元数据已写入: {meta_path}")
 
-    # 可选动态 INT8 量化
+    # 默认执行 W8A32 Weight-Only INT8 量化（或用户显式指定的旧版动态量化）
     if args.quantize_int8:
-        print(f"\n[Stage] 生成权重动态 INT8 量化模型 (*.int8.onnx, profile={args.int8_profile}, QUInt8 per_channel)...")
+        q_title = (
+            f"W8A32{'-QAD' if any_qad else ''} (Weight-Only 对称逐通道 INT8 + FP32 算术)"
+            if eff_quant_mode == W8A32_SCHEME
+            else f"动态量化 ({eff_quant_mode}, QUInt8 per_channel)"
+        )
+        print(f"\n[Stage] 生成量化 ONNX 模型 (*.int8.onnx, {q_title})...")
         for f in exported_files:
-            quantize_onnx_int8(f, int8_profile=args.int8_profile)
+            is_voc_f = "vocoder" in f.stem.lower()
+            file_is_qad = voc_is_qad if is_voc_f else ac_is_qad
+            quantize_onnx_int8(
+                f,
+                quant_mode=eff_quant_mode,
+                min_numel=args.w8a32_min_numel,
+                protect_head=args.protect_head,
+                is_qad=file_is_qad,
+            )
 
     # 数值等价校验
     if not args.skip_verify:

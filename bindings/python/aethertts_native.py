@@ -115,6 +115,10 @@ def _bind_lib(lib: ctypes.CDLL):
     lib.AetherTtsGetLookahead.argtypes = [ctypes.c_void_p]
     lib.AetherTtsGetLookahead.restype = ctypes.c_int32
 
+    if hasattr(lib, "AetherTtsGetQuantizationScheme"):
+        lib.AetherTtsGetQuantizationScheme.argtypes = [ctypes.c_void_p]
+        lib.AetherTtsGetQuantizationScheme.restype = ctypes.c_char_p
+
     lib.AetherTtsSynthesize.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_float]
     lib.AetherTtsSynthesize.restype = ctypes.POINTER(_AetherTtsAudio)
 
@@ -325,6 +329,11 @@ class NativeAetherEngine:
         self.sample_rate = int(self._lib.AetherTtsGetSampleRate(self._handle))
         self.chunk_size = int(self._lib.AetherTtsGetChunkSize(self._handle))
         self.lookahead = int(self._lib.AetherTtsGetLookahead(self._handle))
+        if hasattr(self._lib, "AetherTtsGetQuantizationScheme"):
+            raw_q = self._lib.AetherTtsGetQuantizationScheme(self._handle)
+            self.quantization_scheme = raw_q.decode("utf-8", errors="replace") if raw_q else "fp32"
+        else:
+            self.quantization_scheme = "int8" if use_int8 else "fp32"
 
     def _last_error(self) -> str:
         raw = self._lib.AetherTtsLastError()

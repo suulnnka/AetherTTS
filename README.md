@@ -30,8 +30,11 @@
 python scripts/aethertts_phase1.py --selftest --skip-pip
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 
-# 训练完成后导出离线 + 三段式流式 ONNX（默认 balanced INT8：QUInt8 per-channel 防 AVX2 饱和溢出 + 保护声码器高离群 pw2 层）：
-python scripts/export_onnx.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export --quantize-int8
+# 训练完成后先跑两阶段 INT8 W8A32 量化感知蒸馏 (QAD) 并自动导出三段流式 + 离线 W8A32 ONNX（声码器 ~6.4 MB，三段合计 ~11.7 MB）：
+python scripts/quantize_qad.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export
+
+# 也可直接导出 ONNX（现已默认自动执行 W8A32 Weight-Only 对称逐通道 INT8 量化；加 --use-qad 优先使用 QAD 权重）：
+python scripts/export_onnx.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export
 ```
 
 ```text
@@ -39,18 +42,20 @@ AetherTTS/
 ├── README.md                                     # 项目总览与四阶段路线图（当前文件）
 ├── notebooks/
 │   └── AetherTTS_Colab_Phase1_Experiment.ipynb   # 单一真相源 Notebook（a10 唯一主力 E3 + v5 真清浊音 + MelGAN + 48 阶啁啾谐波源）
-├── cpp/                                          # sherpa-onnx 风格 C++17 流式引擎 + 稳定 C ABI (libaethertts_c_api) + CLI/单测（零 Python/jieba/pypinyin）
+├── cpp/                                          # sherpa-onnx 风格 C++17 流式引擎 + 稳定 C ABI (libaethertts_c_api) + CLI/单测（支持 W8A32 QAD）
 ├── bindings/                                     # 多语言绑定（C / Python ctypes / Go cgo / Rust FFI / C# P/Invoke）与跨平台编译指南
 ├── onnx_export/
 │   └── lexicon/                                  # 离线编译静态词典 (zh_chars.tsv / zh_words.tsv / en_words.tsv)，推理期零 jieba/pypinyin/g2p_en
 ├── scripts/
 │   ├── aethertts_phase1.py                       # 独立 Python CLI 运行器（含 --selftest / --profile-steps，由 sync 脚本确定性生成）
 │   ├── aethertts_lib.py                          # 无副作用纯模型与音系前端库（由 sync 脚本确定性生成，供诊断/推理直接 import）
+│   ├── w8a32_quant.py                            # 统一 W8A32（Weight-Only 对称逐通道 INT8 + FP32 算术）PyTorch STE 与 ONNX 图量化库
+│   ├── quantize_qad.py                           # 两阶段 INT8 W8A32 量化感知蒸馏脚本（Stage 1 声学 + Stage 2 声码器 + 自动导出 W8A32 ONNX）
 │   ├── build_lexicon.py                          # 离线静态词典编译脚本（仅构词典时用 pypinyin/jieba/cmudict）
 │   ├── lexicon_frontend.py                       # 纯标准库静态词典前端 + 0 字延迟推测式流式前端 (PatchPhonemes)
-│   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出、per-channel INT8 量化与数值一致性校验
-│   ├── infer_onnx.py                             # 零 PyTorch/jieba/pypinyin 依赖纯 CPU ONNX Runtime 推理脚本（支持 --stream-chars / --native）
-│   ├── aethertts_server_onnx.py                  # ONNX Runtime 流式 HTTP 演示服务 + web/index.html
+│   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出（默认自动 W8A32 INT8 量化与数值一致性校验）
+│   ├── infer_onnx.py                             # 零 PyTorch/jieba/pypinyin 依赖纯 CPU ONNX Runtime 推理脚本（支持 --w8a32 / --stream-chars / --native）
+│   ├── aethertts_server_onnx.py                  # ONNX Runtime 流式 HTTP 演示服务（支持 W8A32-QAD / W8A32 / FP32 切换）+ web/index.html
 │   ├── diagnose_phase1.py                        # 8 链路逐级隔离诊断、对齐取证、93.75 Hz 调制/空洞检测与 ChunkAttn 校验
 │   ├── run_phase1_local.py                       # Notebook 顺序执行包装器
 │   └── sync_phase1_script.py                     # 单一真相源同步校验脚本（Notebook -> aethertts_lib.py + aethertts_phase1.py）

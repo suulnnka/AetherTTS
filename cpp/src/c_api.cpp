@@ -84,6 +84,12 @@ int32_t AetherTtsGetLookahead(const AetherTtsEngine* engine) {
   return (engine && engine->impl) ? engine->impl->meta().acoustic.lookahead : 0;
 }
 
+const char* AetherTtsGetQuantizationScheme(const AetherTtsEngine* engine) {
+  return (engine && engine->impl)
+             ? engine->impl->quantization_scheme().c_str()
+             : "fp32";
+}
+
 AetherTtsAudio* AetherTtsSynthesize(const AetherTtsEngine* engine,
                                     const char* utf8_text,
                                     float speed) {

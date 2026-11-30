@@ -33,6 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.lexicon_frontend import LexiconPhonemeFrontend, SpeculativeStreamingFrontend
+from scripts.w8a32_quant import W8A32_SCHEME, configure_ort_session_options_for_w8a32
 
 
 def _load_frontend(onnx_dir: Path, vocab: list, frontend_mode: str = "auto", lexicon_dir: Path = None):
@@ -50,22 +51,40 @@ def _load_frontend(onnx_dir: Path, vocab: list, frontend_mode: str = "auto", lex
     return BilingualPhonemeFrontend(vocab=vocab)
 
 
-def _create_session(onnx_path: Path, num_threads: int = 2) -> ort.InferenceSession:
+def _quant_info_from_meta(meta: dict, use_int8: bool, resolved_path: Path = None) -> tuple:
+    """根据 onnx_meta.json 与实际文件路径返回 (is_w8a32, quantization_label)。"""
+    if not use_int8:
+        return False, "FP32"
+    if resolved_path is not None and not (
+        resolved_path.name.endswith(".int8.onnx") or resolved_path.name.endswith(".w8a32.onnx")
+    ):
+        return False, "FP32"
+    q_meta = meta.get("quantization") or {}
+    scheme = str(q_meta.get("scheme", "")).lower()
+    is_qad = bool(q_meta.get("qad", False))
+    if scheme == W8A32_SCHEME or (resolved_path is not None and resolved_path.name.endswith(".w8a32.onnx")):
+        return True, ("W8A32-QAD" if is_qad else "W8A32")
+    return False, "INT8"
+
+
+def _create_session(onnx_path: Path, num_threads: int = 2, is_w8a32: bool = False) -> ort.InferenceSession:
     if not onnx_path.exists():
         raise FileNotFoundError(f"ONNX 模型不存在: {onnx_path}")
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = num_threads
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    configure_ort_session_options_for_w8a32(opts, is_w8a32=is_w8a32)
     return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
 def _resolve_model(onnx_dir: Path, stem: str, use_int8: bool) -> Path:
     if use_int8:
-        cand = onnx_dir / f"{stem}.int8.onnx"
-        if cand.exists():
-            return cand
-        print(f"[Warn] 未找到 {cand.name}，自动回退到 FP32 模型 {stem}.onnx")
+        for suf in (".w8a32.onnx", ".int8.onnx"):
+            cand = onnx_dir / f"{stem}{suf}"
+            if cand.exists():
+                return cand
+        print(f"[Warn] 未找到 {stem}.int8.onnx / {stem}.w8a32.onnx，自动回退到 FP32 模型 {stem}.onnx")
     return onnx_dir / f"{stem}.onnx"
 
 
@@ -102,8 +121,11 @@ class AetherONNXOfflineEngine:
         self.meta = json.loads((self.onnx_dir / "onnx_meta.json").read_text(encoding="utf-8"))
         self.sample_rate = int(self.meta["sample_rate"])
         self.frontend = _load_frontend(self.onnx_dir, self.meta.get("vocab"), frontend_mode, lexicon_dir)
-        self.acoustic_sess = _create_session(_resolve_model(self.onnx_dir, "acoustic", use_int8), num_threads)
-        self.vocoder_sess = _create_session(_resolve_model(self.onnx_dir, "vocoder", use_int8), num_threads)
+        ac_path = _resolve_model(self.onnx_dir, "acoustic", use_int8)
+        voc_path = _resolve_model(self.onnx_dir, "vocoder", use_int8)
+        is_w8a32, self.quantization_label = _quant_info_from_meta(self.meta, use_int8, ac_path)
+        self.acoustic_sess = _create_session(ac_path, num_threads, is_w8a32=is_w8a32)
+        self.vocoder_sess = _create_session(voc_path, num_threads, is_w8a32=is_w8a32)
 
     def synthesize_ids(self, phoneme_ids: list, lang_ids: list, boundary_ids: list, speed: float = 1.0):
         t0 = time.perf_counter()
@@ -429,10 +451,13 @@ class AetherONNXStreamingEngine:
         self.voc_cfg = self.meta["streaming"].get("vocoder") if use_vocoder else None
         self.frontend = _load_frontend(self.onnx_dir, self.meta.get("vocab"), frontend_mode, lexicon_dir)
 
-        self.text_sess = _create_session(_resolve_model(self.onnx_dir, "text_step", use_int8), num_threads)
-        self.frame_sess = _create_session(_resolve_model(self.onnx_dir, "frame_step", use_int8), num_threads)
+        text_path = _resolve_model(self.onnx_dir, "text_step", use_int8)
+        frame_path = _resolve_model(self.onnx_dir, "frame_step", use_int8)
+        is_w8a32, self.quantization_label = _quant_info_from_meta(self.meta, use_int8, text_path)
+        self.text_sess = _create_session(text_path, num_threads, is_w8a32=is_w8a32)
+        self.frame_sess = _create_session(frame_path, num_threads, is_w8a32=is_w8a32)
         self.voc_sess = (
-            _create_session(_resolve_model(self.onnx_dir, "vocoder_step", use_int8), num_threads)
+            _create_session(_resolve_model(self.onnx_dir, "vocoder_step", use_int8), num_threads, is_w8a32=is_w8a32)
             if self.voc_cfg is not None
             else None
         )
@@ -606,7 +631,13 @@ def main():
     ap.add_argument("--out", default="output.wav", help="输出 WAV 文件路径")
     ap.add_argument("--speed", type=float, default=1.0, help="语速倍率（>1 变快，<1 变慢）")
     ap.add_argument("--threads", type=int, default=2, help="ONNX Runtime CPU 线程数（嵌入式目标默认 2）")
-    ap.add_argument("--int8", action="store_true", help="优先加载 *.int8.onnx 量化模型")
+    ap.add_argument("--int8", "--w8a32", dest="int8", action="store_true", help="优先加载 *.w8a32.onnx / *.int8.onnx 量化模型（支持 W8A32 QAD）")
+    ap.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "w8a32", "int8", "fp32"],
+        help="精度选择: auto (与 --int8/--w8a32 联动，否则优先已导出的 W8A32/INT8) / w8a32 / int8 / fp32",
+    )
     ap.add_argument("--frontend", default="auto", choices=["auto", "lexicon", "legacy"],
                     help="前端模式: auto (优先零依赖静态词典) / lexicon / legacy (jieba+pypinyin)")
     ap.add_argument("--stream-chars", type=int, default=0,
@@ -618,10 +649,21 @@ def main():
     onnx_dir = Path(args.onnx_dir).expanduser().resolve()
     out_path = Path(args.out).expanduser().resolve()
 
+    if args.precision == "fp32":
+        use_int8 = False
+    elif args.precision in ("w8a32", "int8") or args.int8:
+        use_int8 = True
+    else:
+        # auto: 若命令行未显式传 --int8，保持历史默认（FP32，若无 FP32 则自动回退到量化模型）
+        stem0 = "text_step" if args.mode == "streaming" else "acoustic"
+        use_int8 = (not (onnx_dir / f"{stem0}.onnx").exists()) and (
+            (onnx_dir / f"{stem0}.int8.onnx").exists() or (onnx_dir / f"{stem0}.w8a32.onnx").exists()
+        )
+
     if args.native:
         from bindings.python.aethertts_native import NativeAetherEngine
 
-        with NativeAetherEngine(model_dir=str(onnx_dir), use_int8=args.int8, num_threads=args.threads) as eng:
+        with NativeAetherEngine(model_dir=str(onnx_dir), use_int8=use_int8, num_threads=args.threads) as eng:
             with eng.create_stream(speed=args.speed) as st:
                 wav_list = []
                 n_chunks = 0
@@ -647,8 +689,9 @@ def main():
                 save_wav(out_path, wav_arr, eng.sample_rate)
                 dur = max(len(wav_arr) / float(eng.sample_rate), 1e-6)
                 extra = f" | first_audio_at_char={first_char}" if first_char > 0 else ""
+                q_str = eng.quantization_scheme.upper()
                 print(
-                    f"[Native C++ Streaming ONNX] phonemes={s.total_phonemes} | frames={s.total_frames} | "
+                    f"[Native C++ Streaming ONNX | {q_str}] phonemes={s.total_phonemes} | frames={s.total_frames} | "
                     f"chunks={n_chunks} | audio={dur:.2f}s | TTFA={s.ttfa_ms:.1f}ms | total={s.total_ms:.1f}ms | "
                     f"RTF={(s.total_ms / 1000.0) / dur:.3f} | patches={s.patches_applied}{extra} -> {out_path}"
                 )
@@ -656,18 +699,18 @@ def main():
 
     if args.mode == "offline":
         engine = AetherONNXOfflineEngine(
-            onnx_dir, use_int8=args.int8, num_threads=args.threads, frontend_mode=args.frontend
+            onnx_dir, use_int8=use_int8, num_threads=args.threads, frontend_mode=args.frontend
         )
         wav, _, _, st = engine.synthesize(args.text, speed=args.speed)
         save_wav(out_path, wav, engine.sample_rate)
         print(
-            f"[Offline ONNX] phonemes={st['n_phonemes']} | frames={st['n_frames']} | audio={st['audio_sec']:.2f}s | "
+            f"[Offline ONNX | {engine.quantization_label}] phonemes={st['n_phonemes']} | frames={st['n_frames']} | audio={st['audio_sec']:.2f}s | "
             f"acoustic={st['acoustic_ms']:.1f}ms + vocoder={st['vocoder_ms']:.1f}ms = {st['total_ms']:.1f}ms | "
             f"RTF={st['rtf']:.3f} -> {out_path}"
         )
     else:
         engine = AetherONNXStreamingEngine(
-            onnx_dir, use_int8=args.int8, num_threads=args.threads, frontend_mode=args.frontend
+            onnx_dir, use_int8=use_int8, num_threads=args.threads, frontend_mode=args.frontend
         )
         wav, _, st = engine.synthesize(args.text, speed=args.speed, stream_chars=args.stream_chars)
         save_wav(out_path, wav, engine.sample_rate)
@@ -678,7 +721,7 @@ def main():
                 f" | first_audio_at_char={st['first_audio_char']}"
             )
         print(
-            f"[Streaming ONNX] phonemes={st['n_phonemes']} | frames={st['n_frames']} | chunks={st['n_chunks']} | "
+            f"[Streaming ONNX | {engine.quantization_label}] phonemes={st['n_phonemes']} | frames={st['n_frames']} | chunks={st['n_chunks']} | "
             f"audio={st['audio_sec']:.2f}s | TTFA={st['ttfa_ms']:.1f}ms | total={st['total_ms']:.1f}ms | "
             f"RTF={st['rtf']:.3f}{extra} -> {out_path}"
         )
