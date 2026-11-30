@@ -27,8 +27,7 @@ outputs/
 *.ckpt
 *.safetensors
 *.onnx
-# 仅随仓库分发 int8 流式 (三段式) ONNX, 供 scripts/aethertts_server_onnx.py 直接加载
-!onnx_export/*_step*.int8.onnx
+# ONNX 一律不随仓库同步：由 scripts/quantize_qad.py / export_onnx.py 在本地导出到 onnx_export/（英文 onnx_export_en/）
 *.mnn
 *.ncnn.bin
 *.gguf

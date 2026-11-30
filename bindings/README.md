@@ -53,6 +53,8 @@ cmake --build cpp/build-arm64 -j
 
 ## 3. 多语言调用示例
 
+以下示例均从 `./onnx_export` 加载模型。仓库不再附带 `*.onnx`，请先按根目录 [README](../README.md) 运行 `scripts/quantize_qad.py` 或 `scripts/export_onnx.py` 导出（英文模型目录为 `./onnx_export_en`）。
+
 ### C++ CLI（模拟 LLM 逐字流式推入）
 ```bash
 ./cpp/build/aethertts_cli --model-dir ./onnx_export \

@@ -1,5 +1,7 @@
 {
   "format_version": "aethertts_onnx_v1",
+  "language": "zh",
+  "dataset": "bznsyp",
   "sample_rate": 24000,
   "n_fft": 1024,
   "hop_length": 256,
@@ -561,5 +563,16 @@
       "stream_mel_first_chunk": 8,
       "stream_mel_chunk": 16
     }
+  },
+  "quantization": {
+    "scheme": "w8a32",
+    "qad": true,
+    "acoustic_qad": true,
+    "vocoder_qad": true,
+    "weight_type": "int8_sym_per_channel",
+    "activation_type": "fp32",
+    "min_numel": 4096,
+    "protect_head": false,
+    "suffix": ".int8.onnx"
   }
 }

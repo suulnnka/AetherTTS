@@ -38,6 +38,7 @@ import copy
 import json
 import math
 import random
+import re
 import subprocess
 import sys
 import time
@@ -122,17 +123,81 @@ def _set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+_VERSION_RE = re.compile(r"v(\d+)")
+
+
+def _cache_version(meta: dict, manifest_path: Path) -> int:
+    """缓存版本号（v5 -> 5）；优先取清单自带的 cache_version，其次从文件名/目录名解析，解析失败为 -1。"""
+    m = (
+        _VERSION_RE.fullmatch(str((meta or {}).get("cache_version") or ""))
+        or _VERSION_RE.search(manifest_path.name)
+        or _VERSION_RE.search(manifest_path.parent.name)
+    )
+    return int(m.group(1)) if m else -1
+
+
+def _feat_paths_from_manifest(manifest_path: Path, root: Path, dataset: str) -> Tuple[int, List[Path]]:
+    """把清单解析为实际存在的 `.pt` 路径；返回 (缓存版本号, 路径列表)，无法解析时列表为空。
+
+    feat_path 失效（如 Colab 云盘副本仍指向旧工作目录）时，按文件名重定位到分片池目录
+    <dataset>_v<N>_pool（与 diagnose_phase1.resolve_feat_path 同约定）。
+    """
+    try:
+        meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return -1, []
+    entries = [e for e in list(meta.get("train", [])) + list(meta.get("val", [])) if isinstance(e, dict) and e.get("feat_path")]
+    ver = _cache_version(meta, manifest_path)
+
+    shard_dirs = [manifest_path.parent]
+    for name in (manifest_path.parent.name, manifest_path.name):
+        shard_dirs.append(manifest_path.parent.parent / f"{name.split('_max')[0]}_pool")
+    if ver >= 0:
+        shard_dirs.append(root / "cache" / f"{dataset}_v{ver}_pool")
+    if (root / "cache").exists():
+        shard_dirs.extend(sorted((root / "cache").glob(f"{dataset}_v*_pool"), reverse=True))
+
+    pts: List[Path] = []
+    for e in entries:
+        p = Path(e["feat_path"])
+        cands = [p] if p.is_absolute() else [manifest_path.parent / p]
+        pts.append(next((c for c in cands + [d / p.name for d in shard_dirs] if c.is_file()), None))
+    n_missing = pts.count(None)
+    if n_missing == len(pts):
+        return ver, []
+    if n_missing:
+        print(f"[Warn] 清单 {manifest_path} 有 {n_missing}/{len(pts)} 条特征分片缺失，已跳过")
+    return ver, [p for p in pts if p is not None]
+
+
 def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") -> List[Path]:
-    """自动发现 Phase 1 特征缓存（优先 <root>/cache 及 v5，其次 <root>/datasets），返回 `.pt` 列表。"""
-    cand_dirs: List[Path] = []
+    """自动发现 Phase 1 特征缓存（优先 <root>/cache 清单与高版本 v5，其次 v4 / <root>/datasets），返回 `.pt` 列表。
+
+    兼容 aethertts_phase1.py 的全部清单落盘位置（与 diagnose_phase1.find_manifest 同约定）：
+      - 本地模式  : <root>/cache/<dataset>_v<N>_max<h>h/manifest.json（分片在 <root>/cache/<dataset>_v<N>_pool/）
+      - Colab 模式: <root>/datasets/<dataset>_v<N>_max<h>h_manifest.json（云盘副本，feat_path 可能已失效）
+      - 旧式/手传 : 目录下 metadata.json / manifest.json，或直接给出 *.pt 分片目录、清单文件路径
+    train 条目排在 val 之前：下游按 cache_files[:max_samples] 截取，验证集仅在训练条目不足时才会参与校准。
+    """
+    manifest_cands: List[Path] = []
+    dir_cands: List[Path] = []
     if explicit_cache:
         p = Path(explicit_cache).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"指定的特征缓存目录不存在: {p}")
-        cand_dirs.append(p)
+        if p.is_file():
+            manifest_cands.append(p)
+        else:
+            dir_cands.append(p)
+            manifest_cands.extend(q for q in (p / "metadata.json", p / "manifest.json") if q.is_file())
     else:
+        for base in (root / "cache", root / "datasets"):
+            if base.exists():
+                manifest_cands.extend(q for q in base.glob(f"{dataset}_v*_max*/manifest.json") if q.is_file())
+                manifest_cands.extend(q for q in base.glob(f"{dataset}_v*_max*_manifest.json") if q.is_file())
         cache_root = root / "cache"
         if cache_root.exists():
+            # 裸分片池回退：无清单时按目录名匹配 <root>/cache 下的分片目录（v5 优先）
             for pat in (
                 f"{dataset}_v5_pool",
                 f"{dataset}_v5*",
@@ -141,11 +206,10 @@ def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") ->
                 f"*{dataset}*",
                 "*",
             ):
-                found = sorted([d for d in cache_root.glob(pat) if d.is_dir()], reverse=True)
-                cand_dirs.extend(found)
+                dir_cands.extend(d for d in sorted(cache_root.glob(pat), reverse=True) if d.is_dir())
         ds_root = root / "datasets"
         if ds_root.exists():
-            # 兼容历史目录布局：匹配 dataset 名与 v5/v4 缓存
+            # 旧式：datasets/ 下任意 cache 目录（带清单则按清单，否则按裸 *.pt 分片）
             for pat in (
                 f"*{dataset}*/cache*v5*",
                 f"*{dataset}*/features*v5*",
@@ -154,24 +218,22 @@ def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") ->
                 f"*{dataset}*/cache*",
                 "**/cache*",
             ):
-                found = sorted([d for d in ds_root.glob(pat) if d.is_dir()], reverse=True)
-                cand_dirs.extend(found)
+                dir_cands.extend(d for d in sorted(ds_root.glob(pat), reverse=True) if d.is_dir())
+        for d in dir_cands:
+            manifest_cands.extend(q for q in (d / "metadata.json", d / "manifest.json") if q.is_file())
 
-    seen = set()
-    for d in cand_dirs:
-        if d in seen:
-            continue
-        seen.add(d)
-        meta_json = d / "metadata.json"
-        if meta_json.exists():
-            try:
-                meta = json.loads(meta_json.read_text(encoding="utf-8"))
-                entries = list(meta.get("train", [])) + list(meta.get("val", []))
-                pts = [Path(e["feat_path"]) for e in entries if e.get("feat_path") and Path(e["feat_path"]).exists()]
-                if pts:
-                    return pts
-            except Exception:
-                pass
+    # 1) 清单优先：按 (缓存版本, 修改时间) 降序，取第一个能解析出分片的清单（稳定排序保留同版本下的列出顺序）
+    ranked = []
+    for mp in dict.fromkeys(manifest_cands):
+        ver, pts = _feat_paths_from_manifest(mp, root, dataset)
+        if pts:
+            ranked.append((ver, mp.stat().st_mtime, pts))
+    if ranked:
+        ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return ranked[0][2]
+
+    # 2) 回退：目录内无清单时按裸 *.pt 分片
+    for d in dict.fromkeys(dir_cands):
         pts = sorted([p for p in d.glob("*.pt") if p.name not in ("stats.pt", "metadata.pt")])
         if pts:
             return pts
@@ -663,7 +725,8 @@ def run_vocoder_qad(
             mel_b = _sample_mel_batch(train_real, synth_mels, batch_size, seg_frames, ac_mel_ratio, device)
             with torch.no_grad():
                 wav_t, lf0_t, uvl_t, aux_t = teacher.forward_with_aux(mel_b, return_head_aux=True)
-                f0_ov = torch.exp(lf0_t.float())
+                # f0_override 与 log_f0_pred 同单位（自然对数 log-F0，_oscillate 内部再 exp 成 Hz）
+                f0_ov = lf0_t.float()
                 uv_ov = (torch.sigmoid(uvl_t.float()) > 0.5).float()
 
             # 75% 步锁教师载波相位直追逐采样波形，25% 步走学生自预测 F0/UV 端到端闭环
@@ -807,7 +870,7 @@ def main():
     ap.add_argument("--swa-window", type=int, default=None, help="覆写声学左窗口 W（仅用于 --dummy；默认随语种/数据集 zh=48 / en=72）")
     ap.add_argument("--acoustic-ckpt", default="", help="手动指定 FP32 教师声学 checkpoint")
     ap.add_argument("--vocoder-ckpt", default="", help="手动指定 FP32 教师声码器 checkpoint")
-    ap.add_argument("--cache-dir", default="", help="手动指定 Phase 1 特征缓存目录 (含 *.pt / metadata.json)")
+    ap.add_argument("--cache-dir", default="", help="手动指定 Phase 1 特征缓存目录 (含 *.pt / metadata.json / manifest.json，也可直接给清单文件路径)")
     ap.add_argument("--text-file", default="", help="可选纯文本语料（每行一句，无特征缓存时用于蒸馏）")
     ap.add_argument("--stage", default="both", choices=["acoustic", "vocoder", "both"], help="执行阶段（默认两阶段 both）")
     ap.add_argument("--qad-dir", default="", help="QAD checkpoint 保存目录（默认 <root>/qad_w8a32_<dataset>）")
@@ -926,7 +989,11 @@ def main():
     if cache_files:
         print(f"[Data] 发现特征缓存: {len(cache_files)} 条 ({cache_files[0].parent})")
     else:
-        print(f"[Data] 未发现特征缓存，使用 {eff_lang} 文本语料 + 教师自蒸馏模式")
+        print(
+            f"[Warn] 未发现特征缓存（已查找 {root / 'cache'} 与 {root / 'datasets'} 下的清单/分片目录），"
+            f"回退为 {eff_lang} 文本语料（内置校准句或 --text-file）+ 教师自蒸馏 Mel；"
+            "如需真实 Mel 蒸馏请通过 --cache-dir 指定特征缓存目录"
+        )
 
     text_samples = _load_text_samples(vocab, cache_files, text_file=args.text_file, language=eff_lang)
     print(f"[Data] 文本校准样本数: {len(text_samples)} (lang={eff_lang})")

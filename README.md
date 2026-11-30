@@ -38,6 +38,9 @@ python scripts/quantize_qad.py --root ./aethertts_exp --dataset bznsyp --profile
 python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --batch-size 64 --root ./aethertts_exp --skip-pip
 python scripts/quantize_qad.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
 # 或直接导出：python scripts/export_onnx.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
+
+# 注意：*.onnx 不随仓库同步（已 gitignore），克隆后需先运行上述 QAD / 导出命令生成模型；
+#       所有推理入口（infer_onnx.py / HTTP 服务 / C++ / 各语言绑定）均从 ./onnx_export（英文 ./onnx_export_en）加载。
 ```
 
 ```text
@@ -47,7 +50,7 @@ AetherTTS/
 │   └── AetherTTS_Colab_Phase1_Experiment.ipynb   # 单一真相源 Notebook（a10 唯一主力 E3 + v5 真清浊音 + MelGAN + 48 阶啁啾谐波源）
 ├── cpp/                                          # sherpa-onnx 风格 C++17 流式引擎 + 稳定 C ABI (libaethertts_c_api) + CLI/单测（支持 W8A32 QAD）
 ├── bindings/                                     # 多语言绑定（C / Python ctypes / Go cgo / Rust FFI / C# P/Invoke）与跨平台编译指南
-├── onnx_export/
+├── onnx_export/                                  # 中文模型目录：仓库仅跟踪 lexicon/ 与 onnx_meta.json；*.onnx 为本地导出产物，不随仓库同步
 │   └── lexicon/                                  # 离线编译静态词典 (zh_chars.tsv / zh_words.tsv / en_words.tsv)，推理期零 jieba/pypinyin/g2p_en
 ├── scripts/
 │   ├── aethertts_phase1.py                       # 独立 Python CLI 运行器（含 --selftest / --profile-steps，由 sync 脚本确定性生成）
@@ -58,6 +61,7 @@ AetherTTS/
 │   ├── lexicon_frontend.py                       # 纯标准库静态词典前端 + 0 字延迟推测式流式前端 (PatchPhonemes)
 │   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出（默认自动 W8A32 INT8 量化与数值一致性校验）
 │   ├── infer_onnx.py                             # 零 PyTorch/jieba/pypinyin 依赖纯 CPU ONNX Runtime 推理脚本（支持 --w8a32 / --stream-chars / --native）
+│   ├── make_eval_samples_onnx.py                 # 纯本地组件（静态词典前端 + ONNX Runtime）生成 ONNX 模型 eval_samples，并与 FP32 ONNX 逐句统计量化漂移
 │   ├── aethertts_server_onnx.py                  # ONNX Runtime 流式 HTTP 演示服务（支持 W8A32-QAD / W8A32 / FP32 切换）+ web/index.html
 │   ├── diagnose_phase1.py                        # 8 链路逐级隔离诊断、对齐取证、93.75 Hz 调制/空洞检测与 ChunkAttn 校验
 │   ├── run_phase1_local.py                       # Notebook 顺序执行包装器
