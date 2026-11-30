@@ -28,6 +28,7 @@ outputs/
 *.safetensors
 *.onnx
 # ONNX 一律不随仓库同步：由 scripts/quantize_qad.py / export_onnx.py 在本地导出到 onnx_export/（英文 onnx_export_en/）
+onnx_export/int8_ab/                       # 本地 INT8/FP32 A/B 试听产物
 *.mnn
 *.ncnn.bin
 *.gguf

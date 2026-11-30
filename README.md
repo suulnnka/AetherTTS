@@ -61,7 +61,6 @@ AetherTTS/
 │   ├── lexicon_frontend.py                       # 纯标准库静态词典前端 + 0 字延迟推测式流式前端 (PatchPhonemes)
 │   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出（默认自动 W8A32 INT8 量化与数值一致性校验）
 │   ├── infer_onnx.py                             # 零 PyTorch/jieba/pypinyin 依赖纯 CPU ONNX Runtime 推理脚本（支持 --w8a32 / --stream-chars / --native）
-│   ├── make_eval_samples_onnx.py                 # 纯本地组件（静态词典前端 + ONNX Runtime）生成 ONNX 模型 eval_samples，并与 FP32 ONNX 逐句统计量化漂移
 │   ├── aethertts_server_onnx.py                  # ONNX Runtime 流式 HTTP 演示服务（支持 W8A32-QAD / W8A32 / FP32 切换）+ web/index.html
 │   ├── diagnose_phase1.py                        # 8 链路逐级隔离诊断、对齐取证、93.75 Hz 调制/空洞检测与 ChunkAttn 校验
 │   ├── run_phase1_local.py                       # Notebook 顺序执行包装器
