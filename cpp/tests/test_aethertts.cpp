@@ -106,41 +106,120 @@ std::vector<PhonemeToken> SimulateStreamingFrontendWithBuffer(
 }
 
 void TestFrontendRules(const ModelMeta& meta, const LexiconFrontend& fe) {
-  std::cout << "[Test 1] Frontend lexicon coverage & G2P rules...\n";
-  auto t_bank = TokensToNames(meta, fe.TextToTokens("银行"));
-  auto t_walk = TokensToNames(meta, fe.TextToTokens("行走"));
-  auto t_mgr = TokensToNames(meta, fe.TextToTokens("行长"));
+  std::cout << "[Test 1] Frontend lexicon coverage & G2P rules (lang="
+            << meta.language << ")...\n";
   auto contains = [](const std::vector<std::string>& v, const std::string& x) {
     for (const auto& s : v) if (s == x) return true;
     return false;
   };
-  CHECK(contains(t_bank, "zh_h") && contains(t_bank, "zh_ang2"));
-  CHECK(contains(t_walk, "zh_x") && contains(t_walk, "zh_ing2"));
-  CHECK(contains(t_mgr, "zh_h") && contains(t_mgr, "zh_ang2") &&
-        contains(t_mgr, "zh_zh") && contains(t_mgr, "zh_ang3"));
+  if (fe.default_lang() != "en") {
+    auto t_bank = TokensToNames(meta, fe.TextToTokens("银行"));
+    auto t_walk = TokensToNames(meta, fe.TextToTokens("行走"));
+    auto t_mgr = TokensToNames(meta, fe.TextToTokens("行长"));
+    CHECK(contains(t_bank, "zh_h") && contains(t_bank, "zh_ang2"));
+    CHECK(contains(t_walk, "zh_x") && contains(t_walk, "zh_ing2"));
+    CHECK(contains(t_mgr, "zh_h") && contains(t_mgr, "zh_ang2") &&
+          contains(t_mgr, "zh_zh") && contains(t_mgr, "zh_ang3"));
 
-  auto t_hello = TokensToNames(meta, fe.TextToTokens("你好"));
-  CHECK(contains(t_hello, "zh_i2") && contains(t_hello, "zh_ao3"));
+    auto t_hello = TokensToNames(meta, fe.TextToTokens("你好"));
+    CHECK(contains(t_hello, "zh_i2") && contains(t_hello, "zh_ao3"));
 
-  auto t_flower = TokensToNames(meta, fe.TextToTokens("花儿"));
-  auto t_child = TokensToNames(meta, fe.TextToTokens("儿童"));
-  CHECK(contains(t_flower, "zh_er_coda"));
-  CHECK(!contains(t_child, "zh_er_coda") && contains(t_child, "zh_er2"));
+    auto t_flower = TokensToNames(meta, fe.TextToTokens("花儿"));
+    auto t_child = TokensToNames(meta, fe.TextToTokens("儿童"));
+    CHECK(contains(t_flower, "zh_er_coda"));
+    CHECK(!contains(t_child, "zh_er_coda") && contains(t_child, "zh_er2"));
+
+    auto t_bu = TokensToNames(meta, fe.TextToTokens("不要"));
+    CHECK(contains(t_bu, "zh_u2"));
+    auto t_yi = TokensToNames(meta, fe.TextToTokens("一起"));
+    CHECK(contains(t_yi, "zh_i4"));
+  }
 
   auto t_wifi = TokensToNames(meta, fe.TextToTokens("Wi-Fi"));
   CHECK(contains(t_wifi, "en_W") && contains(t_wifi, "en_AY1") &&
         contains(t_wifi, "en_F"));
 
-  auto t_bu = TokensToNames(meta, fe.TextToTokens("不要"));
-  CHECK(contains(t_bu, "zh_u2"));
-  auto t_yi = TokensToNames(meta, fe.TextToTokens("一起"));
-  CHECK(contains(t_yi, "zh_i4"));
+  std::cout << "  [PASS] Lexicon G2P rules verified\n";
+}
 
-  std::cout << "  [PASS] Polyphones, 3-tone sandhi, erhua, 一/不 sandhi, English CMUdict\n";
+void TestEnglishStreamingParity(const ModelMeta& meta,
+                                const LexiconFrontend& fe) {
+  std::cout << "[Test 2b] English (C=4, L=14, W=72) char-by-char streaming parity...\n";
+  const std::vector<std::string> en_cases = {
+      "Internationalization and pronunciation of heterogeneous systems require careful acoustic streaming.",
+      "2026 is a great year for 50% efficiency gains in Wi-Fi.",
+  };
+  for (const auto& text : en_cases) {
+    auto offline = fe.TextToTokens(text);
+    // Use EN default language for leading digit test
+    if (fe.default_lang() != "en") {
+      SpeculativeStreamingFrontend sfe_en(fe, "en");
+      std::vector<PhonemeToken> off_en;
+      auto apply_en = [&](const std::vector<PhonemeUpdate>& ups) {
+        for (const auto& u : ups) {
+          if (!u.is_patch) off_en.insert(off_en.end(), u.tokens.begin(), u.tokens.end());
+          else {
+            size_t idx = static_cast<size_t>(std::max<int64_t>(0, u.from_global_idx));
+            if (idx < off_en.size()) off_en.resize(idx);
+            off_en.insert(off_en.end(), u.tokens.begin(), u.tokens.end());
+          }
+        }
+      };
+      apply_en(sfe_en.PushText(text, 0));
+      apply_en(sfe_en.Finish(0));
+      offline = std::move(off_en);
+    }
+    SpeculativeStreamingFrontend sfe(fe, "en");
+    std::vector<PhonemeToken> committed;
+    std::vector<PhonemeToken> pending;
+    const int32_t C = 4, L = 14;
+    auto apply_updates = [&](const std::vector<PhonemeUpdate>& ups, bool is_final) {
+      for (const auto& u : ups) {
+        if (!u.is_patch) {
+          pending.insert(pending.end(), u.tokens.begin(), u.tokens.end());
+        } else {
+          int64_t c_cnt = static_cast<int64_t>(committed.size());
+          int64_t from = u.from_global_idx;
+          int64_t skip = 0;
+          if (from < c_cnt) { skip = c_cnt - from; from = c_cnt; }
+          size_t local = static_cast<size_t>(from - c_cnt);
+          if (local <= pending.size()) pending.resize(local);
+          if (skip < static_cast<int64_t>(u.tokens.size())) {
+            pending.insert(pending.end(), u.tokens.begin() + skip, u.tokens.end());
+          }
+        }
+        while (static_cast<int32_t>(pending.size()) >= C + L) {
+          committed.insert(committed.end(), pending.begin(), pending.begin() + C);
+          pending.erase(pending.begin(), pending.begin() + C);
+        }
+      }
+      if (is_final) {
+        committed.insert(committed.end(), pending.begin(), pending.end());
+        pending.clear();
+      }
+    };
+    auto cps = LexiconFrontend::DecodeUtf8(text);
+    for (char32_t cp : cps) {
+      apply_updates(sfe.PushText(LexiconFrontend::EncodeUtf8Char(cp),
+                                 static_cast<int64_t>(committed.size())),
+                    false);
+    }
+    apply_updates(sfe.Finish(static_cast<int64_t>(committed.size())), true);
+    if (committed != offline) {
+      std::cerr << "EN Mismatch on: " << text << "\n";
+      PrintTokens(meta, "offline ", offline);
+      PrintTokens(meta, "streamed", committed);
+      CHECK(committed == offline);
+    }
+    CHECK(sfe.patches_clipped() == 0);
+    std::cout << "  [PASS] EN streaming == offline (" << offline.size()
+              << " phonemes, clipped=0)\n";
+  }
 }
 
 void TestZeroDelaySpeculativePatching(const ModelMeta& meta,
                                       const LexiconFrontend& fe) {
+  if (fe.default_lang() == "en") return;
   std::cout << "[Test 2] Zero-delay speculative char-by-char emit & lookahead patching...\n";
 
   const std::vector<std::string> cases = {
@@ -290,22 +369,26 @@ void TestEndToEndOnnxStreaming(const std::string& model_dir) {
   CHECK(max_abs_diff < 1e-4f);
 
   AetherTtsStreamReset(stream, 1.0f);
-  std::vector<int64_t> p(16, 48);
-  std::vector<int64_t> l(16, 1);
-  std::vector<int64_t> b(16, 1);
+  int64_t c_sz = std::max<int64_t>(1, AetherTtsGetChunkSize(engine));
+  int64_t l_sz = std::max<int64_t>(0, AetherTtsGetLookahead(engine));
+  int64_t push_n = std::max<int64_t>(16, c_sz * 2 + l_sz);
+  int64_t expected_commit = ((push_n - l_sz) / c_sz) * c_sz;
+  std::vector<int64_t> p(static_cast<size_t>(push_n), 48);
+  std::vector<int64_t> l(static_cast<size_t>(push_n), 1);
+  std::vector<int64_t> b(static_cast<size_t>(push_n), 1);
   p[0] = 1; l[0] = 0; b[0] = 0;
   Ctx ctx2;
-  CHECK(AetherTtsStreamPushPhonemes(stream, p.data(), l.data(), b.data(), 16, cb, &ctx2) == 0);
+  CHECK(AetherTtsStreamPushPhonemes(stream, p.data(), l.data(), b.data(), push_n, cb, &ctx2) == 0);
   AetherTtsStreamStats s2{};
   AetherTtsStreamGetStats(stream, &s2);
-  CHECK(s2.committed_phonemes == 8);
+  CHECK(s2.committed_phonemes == expected_commit);
   std::vector<int64_t> patch_p = {48, 48, 48, 48, 48, 48, 49, 49};
   std::vector<int64_t> patch_l(8, 1);
   std::vector<int64_t> patch_b(8, 1);
   CHECK(AetherTtsStreamPatchPhonemes(stream, 2, patch_p.data(), patch_l.data(),
                                      patch_b.data(), 8, cb, &ctx2) == 0);
   AetherTtsStreamGetStats(stream, &s2);
-  CHECK(s2.committed_phonemes == 8);
+  CHECK(s2.committed_phonemes == expected_commit);
   CHECK(s2.patches_clipped_by_commit >= 1);
   CHECK(AetherTtsStreamFinish(stream, cb, &ctx2) == 0);
   CHECK(!ctx2.wav.empty());
@@ -324,10 +407,11 @@ int main(int argc, char** argv) {
   std::string model_dir = (argc > 1) ? argv[1] : "./onnx_export";
   auto meta = LoadModelMeta(model_dir + "/onnx_meta.json");
   LexiconFrontend fe;
-  fe.Load(meta.vocab, model_dir + "/lexicon");
+  fe.Load(meta.vocab, model_dir + "/lexicon", meta.language);
 
   TestFrontendRules(meta, fe);
   TestZeroDelaySpeculativePatching(meta, fe);
+  TestEnglishStreamingParity(meta, fe);
   TestEndToEndOnnxStreaming(model_dir);
 
   std::cout << "ALL C++ AetherTTS TESTS PASSED!\n";

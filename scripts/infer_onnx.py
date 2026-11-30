@@ -36,11 +36,19 @@ from scripts.lexicon_frontend import LexiconPhonemeFrontend, SpeculativeStreamin
 from scripts.w8a32_quant import W8A32_SCHEME, configure_ort_session_options_for_w8a32
 
 
-def _load_frontend(onnx_dir: Path, vocab: list, frontend_mode: str = "auto", lexicon_dir: Path = None):
+def _load_frontend(
+    onnx_dir: Path,
+    vocab: list,
+    frontend_mode: str = "auto",
+    lexicon_dir: Path = None,
+    default_lang: str = "bilingual",
+):
     lex_dir = Path(lexicon_dir).expanduser().resolve() if lexicon_dir else (onnx_dir / "lexicon")
     if frontend_mode in ("auto", "lexicon"):
-        if (lex_dir / "zh_chars.tsv").exists() and (lex_dir / "zh_words.tsv").exists():
-            return LexiconPhonemeFrontend(lexicon_dir=lex_dir, vocab=vocab)
+        has_zh = (lex_dir / "zh_chars.tsv").exists() and (lex_dir / "zh_words.tsv").exists()
+        has_en = (lex_dir / "en_words.tsv").exists()
+        if has_zh or has_en:
+            return LexiconPhonemeFrontend(lexicon_dir=lex_dir, vocab=vocab, default_lang=default_lang)
         if frontend_mode == "lexicon":
             raise FileNotFoundError(
                 f"未找到静态词典 {lex_dir}，请先运行: python scripts/build_lexicon.py --out-dir {lex_dir}"
@@ -120,7 +128,13 @@ class AetherONNXOfflineEngine:
         self.onnx_dir = Path(onnx_dir).expanduser().resolve()
         self.meta = json.loads((self.onnx_dir / "onnx_meta.json").read_text(encoding="utf-8"))
         self.sample_rate = int(self.meta["sample_rate"])
-        self.frontend = _load_frontend(self.onnx_dir, self.meta.get("vocab"), frontend_mode, lexicon_dir)
+        self.frontend = _load_frontend(
+            self.onnx_dir,
+            self.meta.get("vocab"),
+            frontend_mode,
+            lexicon_dir,
+            default_lang=self.meta.get("language", "bilingual"),
+        )
         ac_path = _resolve_model(self.onnx_dir, "acoustic", use_int8)
         voc_path = _resolve_model(self.onnx_dir, "vocoder", use_int8)
         is_w8a32, self.quantization_label = _quant_info_from_meta(self.meta, use_int8, ac_path)
@@ -226,7 +240,7 @@ class AetherONNXStreamingSession:
 
     与 C++17 核心 cpp/src/streaming_engine.cpp 严格同构：
       - 维护 uncommitted 滑窗缓冲 p_buf/l_buf/b_buf 与已提交计数 committed_phonemes；
-      - 每次仅在 len(p_buf) >= C + L 时提交前 C 个音素（后 L=8 个前瞻音素永不入 KV/Conv 缓存）；
+      - 每次仅在 len(p_buf) >= C + L 时提交前 C 个音素（后 L 个前瞻音素永不入 KV/Conv 缓存）；
       - 当后续文本改变尚未提交音素的读音/变调/儿化/词界时，前端调用 patch_phonemes(from_global_idx, ...)
         就地覆写 p_buf 中对应区段；若 from_global_idx < committed_phonemes，则严格冻结已生成语音的前缀。
     """
@@ -270,7 +284,10 @@ class AetherONNXStreamingSession:
         self.used_text_frontend = False
 
         self.streaming_fe = (
-            SpeculativeStreamingFrontend(self.engine.frontend)
+            SpeculativeStreamingFrontend(
+                self.engine.frontend,
+                default_lang=self.engine.meta.get("language", "bilingual"),
+            )
             if isinstance(self.engine.frontend, LexiconPhonemeFrontend)
             else None
         )
@@ -449,7 +466,13 @@ class AetherONNXStreamingEngine:
         self.mel_mean = np.asarray(self.meta["mel_mean"], dtype=np.float32).reshape(1, self.n_mels, 1)
         self.ac_cfg = self.meta["streaming"]["acoustic"]
         self.voc_cfg = self.meta["streaming"].get("vocoder") if use_vocoder else None
-        self.frontend = _load_frontend(self.onnx_dir, self.meta.get("vocab"), frontend_mode, lexicon_dir)
+        self.frontend = _load_frontend(
+            self.onnx_dir,
+            self.meta.get("vocab"),
+            frontend_mode,
+            lexicon_dir,
+            default_lang=self.meta.get("language", "bilingual"),
+        )
 
         text_path = _resolve_model(self.onnx_dir, "text_step", use_int8)
         frame_path = _resolve_model(self.onnx_dir, "frame_step", use_int8)

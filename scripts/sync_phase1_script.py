@@ -50,6 +50,8 @@ STORAGE_ROOT = Path(os.environ.get("AETHER_ROOT", "./aethertts_exp")).expanduser
 LOCAL_WORK = STORAGE_ROOT
 DRIVE_ROOT = STORAGE_ROOT
 _VOC_LA_DEFAULT = int(os.environ.get("AETHER_VOCODER_LOOKAHEAD", "4"))
+_DATASET_DEFAULT = os.environ.get("AETHER_DATASET", "bznsyp")
+_IS_EN_DEFAULT = (_DATASET_DEFAULT == "ljspeech")
 CFG = {
     "seed": 42,
     "sample_rate": 24000,
@@ -61,9 +63,10 @@ CFG = {
     "max_audio_sec": 12.0,
     "d_model": 256,
     "k_left": 3,
-    "swa_window": 48,
-    "chunk_attn_size": 4,
-    "stream_text_chunk": 4,
+    "swa_window": int(os.environ.get("AETHER_SWA_WINDOW", "72" if _IS_EN_DEFAULT else "48")),
+    "chunk_attn_size": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
+    "stream_text_chunk": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
+    "text_lookahead": int(os.environ.get("AETHER_LOOKAHEAD", "14" if _IS_EN_DEFAULT else "8")),
     "stream_mel_first_chunk": max(6, _VOC_LA_DEFAULT + 4),
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
@@ -73,7 +76,7 @@ CFG = {
     "frame_lookahead": int(os.environ.get("AETHER_FRAME_LOOKAHEAD", "2")),
     "vocoder_lookahead": _VOC_LA_DEFAULT,
     "profile": os.environ.get("AETHER_PROFILE", "standard_phase1"),
-    "dataset_source": os.environ.get("AETHER_DATASET", "bznsyp"),
+    "dataset_source": _DATASET_DEFAULT,
 }
 '''
 
@@ -84,12 +87,13 @@ AetherTTS Phase 1 (a10) — 独立 Python 运行器（无需 Notebook / 无 exec
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 确定性 1:1 生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
 
-默认聚焦唯一主力路线 E3_chunk_attn_C4_L8（5 层深双向分块前瞻 ChunkLookaheadBackbone + 局部窗口相对 RoPE +
-防坍缩单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
+默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=14, W=72 +
+局部窗口相对 RoPE + 防坍缩单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
 同时保留 E0/E1/E2/E4 代码供归档对照（可通过 --models 显式指定）。
 
 用法：
     python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --root ./aethertts_exp
+    python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --root ./aethertts_exp
     python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + 长流式局部 RoPE + 48阶啁啾COLA + MelPatchDisc/相位正则 + autocast 精度门禁
     python scripts/aethertts_phase1.py --profile-steps 20  # 打印单步训练耗时分解后退出
 """
@@ -100,7 +104,10 @@ _AP.add_argument("--root", default="./aethertts_exp", help="Local directory for 
 _AP.add_argument("--profile", default="standard_phase1", choices=["quick_smoke", "standard_phase1", "full_quality"])
 _AP.add_argument("--dataset", default="bznsyp", choices=["bznsyp", "ljspeech", "custom_bilingual"])
 _AP.add_argument("--vocoder", default="both", choices=["both", "pretrained_vocos", "causal_vocos_lite"])
-_AP.add_argument("--models", default="", help="Optional comma-separated model override (default: only E3_chunk_attn_C4_L8).")
+_AP.add_argument("--models", default="", help="Optional comma-separated model override (default: active E3_chunk_attn route).")
+_AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, default=None, help="文本/声学主干右前瞻音素数 L（中文 bznsyp 默认 8，英文 ljspeech 默认 14）.")
+_AP.add_argument("--swa-window", type=int, default=None, help="文本主干左历史 KV 窗口 W（中文 bznsyp 默认 48，英文 ljspeech 默认 72）.")
+_AP.add_argument("--chunk-size", type=int, default=None, help="分块提交音素数 C（默认 4）.")
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
@@ -109,7 +116,7 @@ _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropo
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10 默认 0.05；0 关闭）.")
 _AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10 默认 0.50）.")
 _AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64）.")
-_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末 25% 混入 GT-F0 对齐 GTA 预测 Mel 的概率（默认 0.25；0 表示关闭）.")
+_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末 25%% 混入 GT-F0 对齐 GTA 预测 Mel 的概率（默认 0.25；0 表示关闭）.")
 _AP.add_argument("--backup-steps", type=int, default=1000)
 _AP.add_argument("--backup-minutes", type=float, default=8.0)
 _AP.add_argument("--skip-pip", action="store_true")
@@ -128,6 +135,12 @@ _os.environ["AETHER_BACKUP_STEPS"] = str(_ARGS.backup_steps)
 _os.environ["AETHER_BACKUP_MINUTES"] = str(_ARGS.backup_minutes)
 if _ARGS.models:
     _os.environ["AETHER_MODELS"] = _ARGS.models
+if _ARGS.lookahead is not None:
+    _os.environ["AETHER_LOOKAHEAD"] = str(_ARGS.lookahead)
+if _ARGS.swa_window is not None:
+    _os.environ["AETHER_SWA_WINDOW"] = str(_ARGS.swa_window)
+if _ARGS.chunk_size is not None:
+    _os.environ["AETHER_CHUNK_SIZE"] = str(_ARGS.chunk_size)
 if _ARGS.frame_lookahead is not None:
     _os.environ["AETHER_FRAME_LOOKAHEAD"] = str(_ARGS.frame_lookahead)
 if _ARGS.vocoder_lookahead is not None:

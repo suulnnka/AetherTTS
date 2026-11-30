@@ -26,15 +26,18 @@
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/suulnnka/AetherTTS/blob/main/notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb) — 在 Google Colab 打开（自动云盘高频断点备份）；自建 RTX 4090 / Linux 服务器可直接打开同一 Notebook，或使用 [`aethertts_phase1.py`](scripts/aethertts_phase1.py) 后台运行（全部文件纯本地保存）。
 
 ```bash
-# 自建 RTX 4090 服务器推荐用法（先跑几秒门禁自检，再 tmux 挂后台跑唯一主力 E3 full_quality）：
+# 自建 RTX 4090 服务器推荐用法（先跑几秒门禁自检，再按语种单独训练）：
 python scripts/aethertts_phase1.py --selftest --skip-pip
+
+# 1) 中文单语模型（默认 C=4, L=8, W=48）-> QAD & 导出 ./onnx_export
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
+python scripts/quantize_qad.py --root ./aethertts_exp --dataset bznsyp --profile full_quality --out-dir ./onnx_export
+# 或直接导出：python scripts/export_onnx.py --root ./aethertts_exp --dataset bznsyp --profile full_quality --out-dir ./onnx_export
 
-# 训练完成后先跑两阶段 INT8 W8A32 量化感知蒸馏 (QAD) 并自动导出三段流式 + 离线 W8A32 ONNX（声码器 ~6.4 MB，三段合计 ~11.7 MB）：
-python scripts/quantize_qad.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export
-
-# 也可直接导出 ONNX（现已默认自动执行 W8A32 Weight-Only 对称逐通道 INT8 量化；加 --use-qad 优先使用 QAD 权重）：
-python scripts/export_onnx.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export
+# 2) 英文单语模型（ljspeech 自动启用 C=4, L=14, W=72）-> QAD & 导出 ./onnx_export_en
+python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --batch-size 64 --root ./aethertts_exp --skip-pip
+python scripts/quantize_qad.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
+# 或直接导出：python scripts/export_onnx.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
 ```
 
 ```text

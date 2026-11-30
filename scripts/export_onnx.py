@@ -19,8 +19,11 @@ AetherTTS Phase 1 (a9) ONNX 导出与数值一致性校验脚本。
   3. 全量模式 (--mode both，默认): 同时导出离线 + 三段流式 ONNX，并生成 onnx_meta.json。
 
 用法示例:
-    # 自动从 ./aethertts_exp 发现最新 best.pt 与声码器 final.pt 并导出 + 校验
-    python scripts/export_onnx.py --root ./aethertts_exp --out-dir ./onnx_export
+    # 中文模型：自动从 ./aethertts_exp 发现最新 best.pt 与声码器 final.pt 并导出到 ./onnx_export
+    python scripts/export_onnx.py --root ./aethertts_exp --dataset bznsyp --out-dir ./onnx_export
+
+    # 英文模型 (ljspeech, 默认 C=4, L=14, W=72)：自动匹配并导出到 ./onnx_export_en
+    python scripts/export_onnx.py --root ./aethertts_exp --dataset ljspeech --out-dir ./onnx_export_en
 
     # 手动指定权重路径（仅导出离线两段式）
     python scripts/export_onnx.py --mode offline \\
@@ -29,12 +32,13 @@ AetherTTS Phase 1 (a9) ONNX 导出与数值一致性校验脚本。
         --out-dir ./onnx_export
 
     # 无训练权重时用随机权重做导出与数值等价门禁自检
-    python scripts/export_onnx.py --dummy --out-dir ./onnx_export_smoke
+    python scripts/export_onnx.py --dummy --dataset ljspeech --out-dir ./onnx_export_en_smoke
 """
 import argparse
 import inspect
 import json
 import math
+import shutil
 import sys
 import time
 import warnings
@@ -62,6 +66,40 @@ from scripts.w8a32_quant import (
 # ==============================================================================
 # 1. Checkpoint 自动发现与加载
 # ==============================================================================
+def _resolve_export_language(language_arg: str, dataset: str, cfg: dict) -> str:
+    if language_arg and language_arg != "auto":
+        return str(language_arg).lower()
+    ds = str(cfg.get("dataset_source") or dataset or "bznsyp").lower()
+    if ds == "ljspeech":
+        return "en"
+    if ds == "bznsyp":
+        return "zh"
+    return "bilingual"
+
+
+def _copy_language_lexicon(out_dir: Path, language: str):
+    """若导出目录缺少 lexicon/，从仓库 ./onnx_export/lexicon 复制对应语种所需词典 TSV。"""
+    src_dir = REPO_ROOT / "onnx_export" / "lexicon"
+    dst_dir = out_dir / "lexicon"
+    if not src_dir.exists() or src_dir.resolve() == dst_dir.resolve():
+        return
+    if language == "en":
+        files = ("en_words.tsv",)
+    elif language == "zh":
+        files = ("zh_chars.tsv", "zh_words.tsv")
+    else:
+        files = ("zh_chars.tsv", "zh_words.tsv", "en_words.tsv")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for fn in files:
+        s, d = src_dir / fn, dst_dir / fn
+        if s.exists() and not d.exists():
+            shutil.copy2(s, d)
+            copied.append(fn)
+    if copied:
+        print(f"[Lexicon] 已复制语种词典 ({language}): {', '.join(copied)} -> {dst_dir}")
+
+
 def find_acoustic_ckpt(
     root: Path,
     model_name: str,
@@ -76,19 +114,35 @@ def find_acoustic_ckpt(
             raise FileNotFoundError(f"指定的声学 checkpoint 不存在: {p}")
         return p
     if prefer_qad:
-        qad_cand = root / "qad_w8a32" / "acoustic_qad_w8a32.pt"
-        if qad_cand.exists():
-            return qad_cand
+        for qdir in (root / f"qad_w8a32_{dataset}", root / "qad_w8a32"):
+            qad_cand = qdir / "acoustic_qad_w8a32.pt"
+            if qad_cand.exists():
+                return qad_cand
     runs_dir = root / "runs"
     cands = []
     if runs_dir.exists():
-        for pat in (
-            f"{model_name}_{dataset}_{profile}_a10*",
-            f"{model_name}_{dataset}_{profile}_a9*",
-            f"{model_name}_{dataset}_{profile}_*",
-            f"{model_name}_{dataset}_*",
-            f"{model_name}*",
-        ):
+        if not model_name or model_name == "auto":
+            pref = "E3_chunk_attn_C4_L14_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
+            patterns = (
+                f"{pref}_{dataset}_{profile}_a10*",
+                f"{pref}_{dataset}_{profile}_a9*",
+                f"{pref}_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a10*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a9*",
+                f"E3_chunk_attn*_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_*",
+                f"{pref}*",
+                "E3_chunk_attn*",
+            )
+        else:
+            patterns = (
+                f"{model_name}_{dataset}_{profile}_a10*",
+                f"{model_name}_{dataset}_{profile}_a9*",
+                f"{model_name}_{dataset}_{profile}_*",
+                f"{model_name}_{dataset}_*",
+                f"{model_name}*",
+            )
+        for pat in patterns:
             cands = sorted(runs_dir.glob(pat))
             if cands:
                 break
@@ -97,7 +151,7 @@ def find_acoustic_ckpt(
             if (d / fn).exists():
                 return d / fn
     raise FileNotFoundError(
-        f"在 {runs_dir} 中未找到 {model_name} 的 best.pt / latest.pt。"
+        f"在 {runs_dir} 中未找到 {model_name} (dataset={dataset}) 的 best.pt / latest.pt。"
         "请通过 --acoustic-ckpt 指定路径，或使用 --dummy 进行随机权重自检导出。"
     )
 
@@ -115,9 +169,10 @@ def find_vocoder_ckpt(
             raise FileNotFoundError(f"指定的声码器 checkpoint 不存在: {p}")
         return p
     if prefer_qad:
-        qad_cand = root / "qad_w8a32" / "vocoder_qad_w8a32.pt"
-        if qad_cand.exists():
-            return qad_cand
+        for qdir in (root / f"qad_w8a32_{dataset}", root / "qad_w8a32"):
+            qad_cand = qdir / "vocoder_qad_w8a32.pt"
+            if qad_cand.exists():
+                return qad_cand
     voc_dir = root / "vocoder"
     if not voc_dir.exists():
         return None
@@ -1037,18 +1092,30 @@ def verify_exports(
 
     # 0) 校验纯 Python 前端与 aethertts_lib 完全一致
     pure_fe = PureTextFrontend(vocab=meta["vocab"])
-    for sample in ("你好，请问今天北京的天气怎么样？", "帮我把 Wi-Fi 切换到 5G，一会儿见！"):
+    lang = str(meta.get("language", "bilingual")).lower()
+    if lang == "en":
+        parity_samples = (
+            "Good morning, how is the weather in Seattle today?",
+            "Switch Wi-Fi to 5G mode right now, see you in 2026!",
+        )
+        sample_texts = [
+            "Hello!",
+            "Good morning, how is the weather in Seattle today?",
+            "Internationalization and pronunciation of heterogeneous systems require careful acoustic streaming.",
+        ]
+    else:
+        parity_samples = ("你好，请问今天北京的天气怎么样？", "帮我把 Wi-Fi 切换到 5G，一会儿见！")
+        sample_texts = [
+            "你好！",
+            "你好，请问今天北京的天气怎么样？",
+            "展览馆门口有一点儿花儿，一会儿我们把系统切换到最新模式。",
+        ]
+    for sample in parity_samples:
         assert pure_fe.text_to_ids(sample) == lib.FRONTEND.text_to_ids(sample), f"前端输出不一致: {sample}"
-    print("  [PASS] text_frontend.py <-> aethertts_lib.py 音素/语种/韵律边界 100% 一致")
+    print(f"  [PASS] text_frontend.py <-> aethertts_lib.py 音素/语种/韵律边界 100% 一致 ({lang})")
 
     mel_mean = np.asarray(meta["mel_mean"], dtype=np.float32).reshape(1, -1, 1)
     mel_std = np.asarray(meta["mel_std"], dtype=np.float32).reshape(1, -1, 1)
-
-    sample_texts = [
-        "你好！",
-        "你好，请问今天北京的天气怎么样？",
-        "展览馆门口有一点儿花儿，一会儿我们把系统切换到最新模式。",
-    ]
 
     # 1) 离线声学校验
     mel_ref_for_voc = None
@@ -1208,16 +1275,21 @@ def main():
     ap = argparse.ArgumentParser(description="导出 AetherTTS (声学模型 + 谐波源因果声码器) 到 ONNX（默认自动生成 W8A32 INT8 量化版）")
     ap.add_argument("--root", default="./aethertts_exp", help="训练产物根目录（用于自动发现 checkpoint）")
     ap.add_argument("--profile", default="standard_phase1", help="训练档位名称（如 full_quality / standard_phase1）")
-    ap.add_argument("--dataset", default="bznsyp", help="数据集标识")
-    ap.add_argument("--model", default="E3_chunk_attn_C4_L8", help="声学实验目录前缀")
+    ap.add_argument("--dataset", default="bznsyp", help="数据集标识 (bznsyp / ljspeech / custom_bilingual)")
+    ap.add_argument("--language", default="auto", choices=["auto", "zh", "en", "bilingual"], help="目标导出语种（auto 根据 dataset 自动推断：bznsyp->zh, ljspeech->en）")
+    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L14_W72）")
+    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=14）")
+    ap.add_argument("--swa-window", type=int, default=None, help="覆写声学左窗口 W（仅用于 --dummy；默认随语种/数据集 zh=48 / en=72）")
     ap.add_argument("--acoustic-ckpt", default="", help="手动指定声学模型 checkpoint 路径 (best.pt / acoustic_qad_w8a32.pt)")
     ap.add_argument("--vocoder-ckpt", default="", help="手动指定声码器 checkpoint 路径 (final.pt / vocoder_qad_w8a32.pt)")
-    ap.add_argument("--use-qad", action="store_true", help="优先自动发现 <root>/qad_w8a32/ 下的 QAD 烘焙权重")
+    ap.add_argument("--use-qad", action="store_true", help="优先自动发现 <root>/qad_w8a32_<dataset>/ 或 <root>/qad_w8a32/ 下的 QAD 烘焙权重")
     ap.add_argument("--no-acoustic", action="store_true", help="跳过声学模型导出")
     ap.add_argument("--no-vocoder", action="store_true", help="跳过声码器导出")
     ap.add_argument("--dummy", action="store_true", help="使用随机初始化的 a10 模型导出（用于无权重环境冒烟测试）")
     ap.add_argument("--mode", default="both", choices=["offline", "streaming", "both"], help="导出模式（默认 both）")
-    ap.add_argument("--out-dir", default="./onnx_export", help="ONNX 输出目录")
+    ap.add_argument("--out-dir", default="", help="ONNX 输出目录（留空时 en 默认 ./onnx_export_en，其余默认 ./onnx_export）")
+    ap.add_argument("--copy-lexicon", action="store_true", default=True, help="若输出目录缺少 lexicon/，自动从 ./onnx_export/lexicon 复制对应语种词典 TSV")
+    ap.add_argument("--no-copy-lexicon", dest="copy_lexicon", action="store_false", help="不自动复制 lexicon/ 词典目录")
     ap.add_argument("--opset", type=int, default=None, help="指定 ONNX opset（默认 legacy=17, dynamo=18）")
     ap.add_argument("--exporter", default="auto", choices=["auto", "legacy", "dynamo"], help="PyTorch ONNX 导出后端")
     ap.add_argument(
@@ -1246,20 +1318,24 @@ def main():
 
     torch.set_num_threads(max(1, min(4, torch.get_num_threads())))
     root = Path(args.root).expanduser().resolve()
-    out_dir = Path(args.out_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
     acoustic_model = None
     vocoder_model = None
     cfg = dict(lib.CFG)
+    cfg["dataset_source"] = args.dataset
     stats = None
     vocab = list(lib.FRONTEND.vocab)
     ac_is_qad = False
     voc_is_qad = False
 
     if args.dummy:
-        print("[Load] --dummy 模式：初始化随机权重 AetherTTS a10 声学模型与 CausalVocosLite (48h chirp)")
+        eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
+        dummy_la = int(args.lookahead) if args.lookahead is not None else (14 if eff_lang == "en" else 8)
+        dummy_w = int(args.swa_window) if args.swa_window is not None else (72 if eff_lang == "en" else 48)
+        cfg["text_lookahead"] = dummy_la
+        cfg["swa_window"] = dummy_w
+        print(f"[Load] --dummy 模式：初始化随机权重 AetherTTS a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
         if not args.no_acoustic:
             acoustic_model = lib.AetherAcousticModel(
                 vocab_size=len(vocab),
@@ -1267,8 +1343,8 @@ def main():
                 d_model=cfg["d_model"],
                 n_mels=cfg["n_mels"],
                 k_left=cfg["k_left"],
-                lookahead=8,
-                swa_window=cfg["swa_window"],
+                lookahead=dummy_la,
+                swa_window=dummy_w,
                 chunk_size=cfg["chunk_attn_size"],
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
@@ -1301,6 +1377,7 @@ def main():
             q_tag = " [W8A32-QAD]" if ac_is_qad else ""
             print(
                 f"[Load] 声学权重{q_tag}: {ac_path} | backbone={acoustic_model.backbone_type} "
+                f"(L={acoustic_model.lookahead}, W={acoustic_model.backbone.layers[0].window_size if hasattr(acoustic_model.backbone, 'layers') else '?'}) "
                 f"| params={lib.count_params_m(acoustic_model):.2f}M | step={ckpt.get('step')}"
             )
         if not args.no_vocoder:
@@ -1318,9 +1395,16 @@ def main():
                     f"[Load] 声码器权重{q_tag}: {voc_path} | dim={vocoder_model.dim}, lookahead={vocoder_model.lookahead}, "
                     f"H={vocoder_model.n_harmonics}, chirp={vocoder_model.use_chirp} | params={lib.count_params_m(vocoder_model):.2f}M"
                 )
+        eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
 
     if acoustic_model is None and vocoder_model is None:
         raise RuntimeError("声学模型与声码器均未加载，无可导出模型。")
+
+    default_out = "./onnx_export_en" if eff_lang == "en" else "./onnx_export"
+    out_dir = Path(args.out_dir or default_out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.copy_lexicon:
+        _copy_language_lexicon(out_dir, eff_lang)
 
     # 统一 Mel 反归一化统计量（优先取声学 checkpoint 的 stats，其次回退到声码器内置 buffer）
     n_mels = acoustic_model.n_mels if acoustic_model is not None else vocoder_model.mel_mean.shape[1]
@@ -1345,6 +1429,8 @@ def main():
     exported_files = []
     meta = {
         "format_version": "aethertts_onnx_v1",
+        "language": eff_lang,
+        "dataset": str(cfg.get("dataset_source", args.dataset)),
         "sample_rate": int(cfg.get("sample_rate", 24000)),
         "n_fft": int(vocoder_model.n_fft if vocoder_model is not None else cfg.get("n_fft", 1024)),
         "hop_length": int(vocoder_model.hop_length if vocoder_model is not None else cfg.get("hop_length", 256)),

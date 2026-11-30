@@ -113,8 +113,10 @@ class OnnxEngine:
         return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def warmup(self):
-        self.synthesize("预热。")
-        for _ in self.stream("预热。"):
+        lang = str(self.engine.meta.get("language", "bilingual")).lower()
+        sample = "Hello." if lang == "en" else "预热。"
+        self.synthesize(sample)
+        for _ in self.stream(sample):
             pass
 
 

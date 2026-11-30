@@ -5,12 +5,13 @@ AetherTTS Phase 1 (a10) — 独立 Python 运行器（无需 Notebook / 无 exec
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 确定性 1:1 生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
 
-默认聚焦唯一主力路线 E3_chunk_attn_C4_L8（5 层深双向分块前瞻 ChunkLookaheadBackbone + 局部窗口相对 RoPE +
-防坍缩单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
+默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=14, W=72 +
+局部窗口相对 RoPE + 防坍缩单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
 同时保留 E0/E1/E2/E4 代码供归档对照（可通过 --models 显式指定）。
 
 用法：
     python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --root ./aethertts_exp
+    python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --root ./aethertts_exp
     python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + 长流式局部 RoPE + 48阶啁啾COLA + MelPatchDisc/相位正则 + autocast 精度门禁
     python scripts/aethertts_phase1.py --profile-steps 20  # 打印单步训练耗时分解后退出
 """
@@ -21,7 +22,10 @@ _AP.add_argument("--root", default="./aethertts_exp", help="Local directory for 
 _AP.add_argument("--profile", default="standard_phase1", choices=["quick_smoke", "standard_phase1", "full_quality"])
 _AP.add_argument("--dataset", default="bznsyp", choices=["bznsyp", "ljspeech", "custom_bilingual"])
 _AP.add_argument("--vocoder", default="both", choices=["both", "pretrained_vocos", "causal_vocos_lite"])
-_AP.add_argument("--models", default="", help="Optional comma-separated model override (default: only E3_chunk_attn_C4_L8).")
+_AP.add_argument("--models", default="", help="Optional comma-separated model override (default: active E3_chunk_attn route).")
+_AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, default=None, help="文本/声学主干右前瞻音素数 L（中文 bznsyp 默认 8，英文 ljspeech 默认 14）.")
+_AP.add_argument("--swa-window", type=int, default=None, help="文本主干左历史 KV 窗口 W（中文 bznsyp 默认 48，英文 ljspeech 默认 72）.")
+_AP.add_argument("--chunk-size", type=int, default=None, help="分块提交音素数 C（默认 4）.")
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
@@ -49,6 +53,12 @@ _os.environ["AETHER_BACKUP_STEPS"] = str(_ARGS.backup_steps)
 _os.environ["AETHER_BACKUP_MINUTES"] = str(_ARGS.backup_minutes)
 if _ARGS.models:
     _os.environ["AETHER_MODELS"] = _ARGS.models
+if _ARGS.lookahead is not None:
+    _os.environ["AETHER_LOOKAHEAD"] = str(_ARGS.lookahead)
+if _ARGS.swa_window is not None:
+    _os.environ["AETHER_SWA_WINDOW"] = str(_ARGS.swa_window)
+if _ARGS.chunk_size is not None:
+    _os.environ["AETHER_CHUNK_SIZE"] = str(_ARGS.chunk_size)
 if _ARGS.frame_lookahead is not None:
     _os.environ["AETHER_FRAME_LOOKAHEAD"] = str(_ARGS.frame_lookahead)
 if _ARGS.vocoder_lookahead is not None:
@@ -142,23 +152,35 @@ if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = True
 
 # ==============================================================================
-# 2) 用户核心配置区（默认唯一主力路线：E3_chunk_attn_C4_L8；旧对照代码保留但不默认运行）
+# 2) 用户核心配置区（单语独立训练：中文 C=4/L=8/W=48；英文 ljspeech 自动切换 C=4/L=14/W=72）
 # ==============================================================================
 EXPERIMENT_PROFILE = os.environ.get("AETHER_PROFILE", "standard_phase1")
 DATASET_SOURCE = os.environ.get("AETHER_DATASET", "bznsyp")
 VOCODER_MODE = os.environ.get("AETHER_VOCODER", "both")
 
+# 按数据集自动匹配最优流式参数：中文默认 (C=4, L=8, W=48)；英文 (ljspeech) 自动放大至 (C=4, L=14, W=72)
+# 以完整覆盖多音节长单词（如 Internationalization ≈ 14 音素），支持通过 AETHER_CHUNK_SIZE / AETHER_LOOKAHEAD / AETHER_SWA_WINDOW 覆写
+_IS_EN_DS = (DATASET_SOURCE == "ljspeech")
+CHUNK_SIZE = int(os.environ.get("AETHER_CHUNK_SIZE", "4"))
+TEXT_LOOKAHEAD = int(os.environ.get("AETHER_LOOKAHEAD", "14" if _IS_EN_DS else "8"))
+SWA_WINDOW = int(os.environ.get("AETHER_SWA_WINDOW", "72" if _IS_EN_DS else "48"))
+PRIMARY_EXP_NAME = (
+    f"E3_chunk_attn_C{CHUNK_SIZE}_L{TEXT_LOOKAHEAD}"
+    if (CHUNK_SIZE == 4 and TEXT_LOOKAHEAD == 8 and SWA_WINDOW == 48)
+    else f"E3_chunk_attn_C{CHUNK_SIZE}_L{TEXT_LOOKAHEAD}_W{SWA_WINDOW}"
+)
+
 # 全部已实现的架构注册表（保留 E0/E1/E2/E4 代码供归档对照或 --models 显式指定）
 ALL_EXPERIMENTS = [
-    ("E0_offline_bitransformer", "offline_transformer", 0),  # [归档保留] 离线全双向 Transformer
-    ("E1_conv_unigru_L0",        "conv_gru",            0),  # [归档保留] 0 前瞻严格因果基线
-    ("E1_conv_unigru_L8",        "conv_gru",            8),  # [归档保留] 8 音素浅前瞻 + ConvNeXt + Uni-GRU
-    ("E2_swa_L8",                "swa",                 8),  # [归档保留] 8 音素浅前瞻 + 滑窗 SWA (W=48)
-    ("E3_chunk_attn_C4_L8",      "chunk_attn",          8),  # ★ 唯一默认主力：5 层深双向分块前瞻 (C=4, L=8, W=48)
-    ("E4_gated_deltanet_L8",     "gdn",                 8),  # [归档保留] 8 音素浅前瞻 + 标准门控 DeltaNet
+    ("E0_offline_bitransformer", "offline_transformer", 0),               # [归档保留] 离线全双向 Transformer
+    ("E1_conv_unigru_L0",        "conv_gru",            0),               # [归档保留] 0 前瞻严格因果基线
+    ("E1_conv_unigru_L8",        "conv_gru",            TEXT_LOOKAHEAD),  # [归档保留] 浅前瞻 + ConvNeXt + Uni-GRU
+    ("E2_swa_L8",                "swa",                 TEXT_LOOKAHEAD),  # [归档保留] 浅前瞻 + 滑窗 SWA
+    (PRIMARY_EXP_NAME,           "chunk_attn",          TEXT_LOOKAHEAD),  # ★ 唯一默认主力：5 层深双向分块前瞻 (C, L, W)
+    ("E4_gated_deltanet_L8",     "gdn",                 TEXT_LOOKAHEAD),  # [归档保留] 浅前瞻 + 标准门控 DeltaNet
 ]
 DEFAULT_EXPERIMENTS = [
-    ("E3_chunk_attn_C4_L8", "chunk_attn", 8),
+    (PRIMARY_EXP_NAME, "chunk_attn", TEXT_LOOKAHEAD),
 ]
 
 _filter_models = os.environ.get("AETHER_MODELS", "").strip()
@@ -238,9 +260,10 @@ CFG = {
     "max_audio_sec": 12.0,
     "d_model": 256,
     "k_left": 3,
-    "swa_window": 48,
-    "chunk_attn_size": 4,           # E3 分块深前瞻注意力每次提交的音素数 C（≈ 2 汉字）
-    "stream_text_chunk": 4,         # 流式评测/测速每次喂入 4 音素（与 C=4 对齐）
+    "swa_window": SWA_WINDOW,
+    "chunk_attn_size": CHUNK_SIZE,  # E3 分块深前瞻注意力每次提交的音素数 C（中文≈2汉字）
+    "stream_text_chunk": CHUNK_SIZE,# 流式评测/测速每次喂入 C 音素（与 chunk_attn_size 对齐）
+    "text_lookahead": TEXT_LOOKAHEAD,  # 默认文本主干右前瞻音素数 L（中文 8 / 英文 14）
     "stream_mel_chunk": 16,         # 稳态声码器块长 16 帧 (~171ms)，兼顾高吞吐与零接缝爆音
     "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.25")),  # Stage 2 末 25% 低学习率阶段混入 GT-F0 对齐 GTA 预测 Mel 的比例
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),    # a9 全链路抗过拟合 Dropout（终结 250-epoch 过拟合）
@@ -253,7 +276,7 @@ CFG = {
     "lr_mel_disc": 2e-4,
     # 流式首包 TTFA 评测口径：t=0 记为 LLM 第一个 token 到达，文本按 tok_rate × chars_per_tok 的节奏逐字到达
     "llm_tok_rate": float(os.environ.get("AETHER_LLM_TOK_RATE", "25.0")),          # LLM 解码吞吐 (token/s)
-    "llm_chars_per_tok": float(os.environ.get("AETHER_LLM_CHARS_PER_TOK", "1.5")), # 中文平均每 token 汉字数
+    "llm_chars_per_tok": float(os.environ.get("AETHER_LLM_CHARS_PER_TOK", "4.0" if _IS_EN_DS else "1.5")), # 中文≈1.5汉字/tok，英文≈4字符/tok
     "lr_acoustic": 4e-4,
     "lr_vocoder": 2e-4,
     "env_mode": ENV_MODE,
@@ -273,7 +296,8 @@ if _bs_override:
 
 CFG["run_suffix"] = f"{CFG['dataset_source']}_{CFG['profile']}_{ARCH_TAG}"
 CFG["acoustic_suffix"] = f"{CFG['run_suffix']}_fL{CFG['frame_lookahead']}"
-CFG["eval_suffix"] = f"{CFG['acoustic_suffix']}_vL{CFG['vocoder_lookahead']}"
+_arch_la_suffix = "" if (CHUNK_SIZE == 4 and TEXT_LOOKAHEAD == 8 and SWA_WINDOW == 48) else f"_C{CHUNK_SIZE}_L{TEXT_LOOKAHEAD}_W{SWA_WINDOW}"
+CFG["eval_suffix"] = f"{CFG['acoustic_suffix']}_vL{CFG['vocoder_lookahead']}{_arch_la_suffix}"
 
 def _supports_native_bf16() -> bool:
     """仅在 Ampere+ (sm_80+) 且原生硬件支持 BF16 时返回 True；T4/V100 (sm_75/70) 强制走原生 FP16 Tensor Core，避免软件模拟 BF16。"""
@@ -301,7 +325,7 @@ if os.environ.get("HF_ENDPOINT"):
     print(f"HF Endpoint   : {os.environ['HF_ENDPOINT']}")
 print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={CFG['batch_size']} | steps={CFG['acoustic_steps']}")
 print(f"Backup Cadence: every {BACKUP_EVERY_STEPS} steps or {BACKUP_EVERY_MINUTES:.1f} min (+ milestone every {SAVE_MILESTONE_EVERY} steps + SIGTERM/Ctrl+C emergency save)")
-print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, H={CFG['vocoder_n_harmonics']}, first={CFG['stream_mel_first_chunk']}f) | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
+print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']}, W={CFG['swa_window']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, H={CFG['vocoder_n_harmonics']}, first={CFG['stream_mel_first_chunk']}f) | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
 print(f"Active Route  : {[x[0] for x in EXPERIMENTS]}")
 print("=" * 72)
 
@@ -3533,7 +3557,20 @@ def run_chunk_attn_parallel_and_long_stream_tests():
         long_diff = (y_long_off - torch.cat(outs_l, dim=1)).abs().max().item()
         assert long_diff < 1e-5, f"Long stream T=605 mismatch: {long_diff}"
         assert bb.layers[0]._rope_cos.shape[0] == 128 and st_l["layers"][0]["k"].shape[2] == 16
-    print(f"  [PASS] {'ChunkAttn Parallel+LongRoPE':26s} | Fwd: {fwd_diff:.2e} | Grad: {pgrad_diff:.2e} | T=605 Diff: {long_diff:.2e}")
+        # 英文配置 (C=4, L=14, W=72) 长流式离线/流式等价校验（W+C+L=90 <= 128）
+        bb_en = ChunkLookaheadBackbone(d_model=64, chunk_size=4, lookahead=14, n_layers=5, n_heads=4, window_size=72)
+        x_en = torch.randn(1, 210, D)
+        y_en_off = bb_en.forward(x_en)
+        st_en = bb_en.init_state(1, x_en.device, x_en.dtype)
+        outs_en = []
+        for s in range(0, 210, 4):
+            o_en, st_en = bb_en.forward_step(x_en[:, s : s + 4], st_en, is_final=(s + 4 >= 210))
+            if o_en.shape[1] > 0:
+                outs_en.append(o_en)
+        en_diff = (y_en_off - torch.cat(outs_en, dim=1)).abs().max().item()
+        assert en_diff < 1e-5, f"English (C=4, L=14, W=72) stream mismatch: {en_diff}"
+        assert bb_en.layers[0]._rope_cos.shape[0] == 128 and st_en["layers"][0]["k"].shape[2] == 72
+    print(f"  [PASS] {'ChunkAttn Parallel+LongRoPE':26s} | Fwd: {fwd_diff:.2e} | Grad: {pgrad_diff:.2e} | T=605 Diff: {long_diff:.2e} | EN(L14,W72): {en_diff:.2e}")
 
 def run_autocast_precision_tests():
     """训练实际数值配置（Ampere+ BF16 / T4 原生 FP16 autocast）门禁：对齐器 / GDN 分块扫描 / 谐波源基频头 / iSTFT 头不得被 autocast 降精度。
@@ -3597,9 +3634,13 @@ def run_autocast_precision_tests():
 
         # 4) 主力 E3：autocast 下并行训练路径 vs 逐块串行 / 流式路径只应相差 bf16 舍入量级，且无 NaN / Inf
         torch.manual_seed(7)
-        bb = ChunkLookaheadBackbone(d_model=256, chunk_size=4, lookahead=8, n_layers=5, n_heads=4, window_size=48).to(dev)
-        mask = torch.arange(75, device=dev)[None, :] < torch.tensor([75, 43, 19, 3], device=dev)[:, None]
-        xb = torch.randn(4, 75, 256, device=dev) * mask[:, :, None].float()
+        _t_ac = max(96, CFG["swa_window"] + CFG["chunk_attn_size"] + 24)
+        bb = ChunkLookaheadBackbone(
+            d_model=256, chunk_size=CFG["chunk_attn_size"], lookahead=CFG["text_lookahead"],
+            n_layers=5, n_heads=4, window_size=CFG["swa_window"],
+        ).to(dev)
+        mask = torch.arange(_t_ac, device=dev)[None, :] < torch.tensor([_t_ac, 43, 19, 3], device=dev)[:, None]
+        xb = torch.randn(4, _t_ac, 256, device=dev) * mask[:, :, None].float()
         with torch.no_grad():
             with _ac():
                 y_par, y_seq = bb.forward(xb, mask=mask), bb._forward_sequential(xb, mask=mask)
@@ -3626,7 +3667,7 @@ def run_architecture_and_streaming_tests():
     gate_models = ALL_EXPERIMENTS if globals().get("SELFTEST", False) else EXPERIMENTS
 
     with torch.no_grad():
-        T = 75
+        T = max(96, CFG["swa_window"] + CFG["chunk_attn_size"] + 24)
         pids = torch.randint(4, FRONTEND.vocab_size, (1, T), dtype=torch.long)
         lids = torch.randint(0, 3, (1, T), dtype=torch.long)
         bids = torch.randint(0, 5, (1, T), dtype=torch.long)
@@ -5175,13 +5216,15 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     gta_dir = None
     gta_prob = float(CFG.get("vocoder_gta_prob", 0.35))
     # 声学对齐健康门控：若主力声学模型发生 dur==1 > 35% 坍缩，自动禁用 GTA 混合以防糊谱污染声码器
-    _primary_hist = TRAIN_HISTORIES.get("E3_chunk_attn_C4_L8") or (next(iter(TRAIN_HISTORIES.values())) if TRAIN_HISTORIES else {})
+    _primary_name = EXPERIMENTS[0][0] if EXPERIMENTS else "E3_chunk_attn_C4_L8"
+    _primary_hist = TRAIN_HISTORIES.get(_primary_name) or TRAIN_HISTORIES.get("E3_chunk_attn_C4_L8") or (next(iter(TRAIN_HISTORIES.values())) if TRAIN_HISTORIES else {})
     _d1_list = _primary_hist.get("val_dur1_pct") or []
     if _d1_list and min(_d1_list) > 0.35:
         print(f"[GTA Gate Warn] 检测到声学模型最小 dur==1 比例为 {min(_d1_list):.1%} (>35%)，自动禁用 GTA 混合以保护声码器音质！", flush=True)
         gta_prob = 0.0
     if primary_acoustic_model is not None and gta_prob > 0.0 and s2_steps > 0:
-        gta_dir = build_gta_mel_cache(primary_acoustic_model, DATASET_META["train"], VOC_LOCAL_DIR / "gta_mels")
+        _gta_tag = "gta_mels" if _primary_name == "E3_chunk_attn_C4_L8" else f"gta_mels_{_primary_name}"
+        gta_dir = build_gta_mel_cache(primary_acoustic_model, DATASET_META["train"], VOC_LOCAL_DIR / _gta_tag)
     # a9: Stage 2 前 75% 用 100% 纯真声 Mel 锁死自然谐波与连续相位，仅在末 25% 低 LR 阶段混入 GT-F0 对齐 GTA 温和精调
     gta_start_step = s1_steps + int(s2_steps * 0.75) if gta_dir is not None else total_steps + 1
 
@@ -5393,7 +5436,8 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
 
 CAUSAL_VOCODER = None
 if CFG["vocoder_mode"] in ("both", "causal_vocos_lite"):
-    _primary_m = TRAINED_MODELS.get("E3_chunk_attn_C4_L8") or (next(iter(TRAINED_MODELS.values())) if TRAINED_MODELS else None)
+    _primary_k = EXPERIMENTS[0][0] if EXPERIMENTS else "E3_chunk_attn_C4_L8"
+    _primary_m = TRAINED_MODELS.get(_primary_k) or TRAINED_MODELS.get("E3_chunk_attn_C4_L8") or (next(iter(TRAINED_MODELS.values())) if TRAINED_MODELS else None)
     CAUSAL_VOCODER = train_or_load_causal_vocoder(primary_acoustic_model=_primary_m)
 
 # #############################################################################

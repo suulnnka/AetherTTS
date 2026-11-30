@@ -267,7 +267,7 @@ AetherEngine::AetherEngine(const EngineOptions& opts)
   std::string lex_dir = opts.lexicon_dir.empty()
                             ? (model_dir / "lexicon").string()
                             : opts.lexicon_dir;
-  frontend_.Load(meta_.vocab, lex_dir);
+  frontend_.Load(meta_.vocab, lex_dir, meta_.language);
 
   std::string text_path = ResolveModelPath(opts.model_dir, "text_step", opts.use_int8);
   std::string frame_path = ResolveModelPath(opts.model_dir, "frame_step", opts.use_int8);
@@ -377,7 +377,7 @@ struct AetherStream::State {
 AetherStream::AetherStream(const AetherEngine& engine, float speed)
     : engine_(engine),
       speed_(speed),
-      streaming_fe_(engine.frontend()),
+      streaming_fe_(engine.frontend(), engine.meta().language),
       state_(std::make_unique<State>()) {
   Reset(speed);
 }

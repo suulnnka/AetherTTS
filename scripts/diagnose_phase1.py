@@ -43,20 +43,41 @@ def find_checkpoint(root: Path, model_name: str, profile: str, dataset: str, exp
         assert p.exists(), f"指定 checkpoint 不存在: {p}"
         return p
     runs_dir = root / "runs"
-    cands = (
-        sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_a10*"))
-        or sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_a9*"))
-        or sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_a8*"))
-        or sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_a7*"))
-        or sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_a6*"))
-    ) if runs_dir.exists() else []
-    if not cands and runs_dir.exists():
-        cands = sorted(runs_dir.glob(f"{model_name}_{dataset}_{profile}_*")) or sorted(runs_dir.glob(f"{model_name}*"))
+    cands = []
+    if runs_dir.exists():
+        if not model_name or model_name == "auto":
+            pref = "E3_chunk_attn_C4_L14_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
+            patterns = (
+                f"{pref}_{dataset}_{profile}_a10*",
+                f"{pref}_{dataset}_{profile}_a9*",
+                f"{pref}_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a10*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a9*",
+                f"E3_chunk_attn*_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_*",
+                f"{pref}*",
+                "E3_chunk_attn*",
+            )
+        else:
+            patterns = (
+                f"{model_name}_{dataset}_{profile}_a10*",
+                f"{model_name}_{dataset}_{profile}_a9*",
+                f"{model_name}_{dataset}_{profile}_a8*",
+                f"{model_name}_{dataset}_{profile}_a7*",
+                f"{model_name}_{dataset}_{profile}_a6*",
+                f"{model_name}_{dataset}_{profile}_*",
+                f"{model_name}_{dataset}_*",
+                f"{model_name}*",
+            )
+        for pat in patterns:
+            cands = sorted(runs_dir.glob(pat))
+            if cands:
+                break
     for d in reversed(cands):
         for fn in ("best.pt", "latest.pt"):
             if (d / fn).exists():
                 return d / fn
-    raise FileNotFoundError(f"在 {runs_dir} 中未找到 {model_name} 的 best.pt / latest.pt，请通过 --ckpt 指定。")
+    raise FileNotFoundError(f"在 {runs_dir} 中未找到 {model_name} (dataset={dataset}) 的 best.pt / latest.pt，请通过 --ckpt 指定。")
 
 
 def find_vocoder_ckpt(root: Path, profile: str, dataset: str, explicit: str = ""):
@@ -617,7 +638,7 @@ def main():
     ap.add_argument("--root", default="./aethertts_exp")
     ap.add_argument("--profile", default="standard_phase1")
     ap.add_argument("--dataset", default="bznsyp")
-    ap.add_argument("--model", default="E3_chunk_attn_C4_L8")
+    ap.add_argument("--model", default="auto")
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--vocoder-ckpt", default="")
     ap.add_argument("--cache-dir", default="")
@@ -629,12 +650,13 @@ def main():
     args = ap.parse_args()
 
     root = Path(args.root).expanduser().resolve()
-    out_dir = root / "diag_out" / args.model
-    out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ckpt_path = find_checkpoint(root, args.model, args.profile, args.dataset, args.ckpt)
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    diag_tag = ckpt_path.parent.name if args.model in ("", "auto") else args.model
+    out_dir = root / "diag_out" / diag_tag
+    out_dir.mkdir(parents=True, exist_ok=True)
     cfg = ckpt.get("cfg", {})
     stats = ckpt["stats"]
     bb_type = ckpt.get("backbone_type", "chunk_attn")

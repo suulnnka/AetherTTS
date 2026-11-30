@@ -55,6 +55,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import aethertts_lib as lib
 from scripts.export_onnx import (
+    _resolve_export_language,
     find_acoustic_ckpt,
     find_vocoder_ckpt,
     load_acoustic_model,
@@ -67,11 +68,10 @@ from scripts.w8a32_quant import (
     snapshot_w8a32_state_dict,
 )
 
-# 内置中英双语 + 混读 + 多音字 + 变调 + 儿化校准语料（无缓存/文本文件时兜底）
-BUILTIN_CALIB_TEXTS = [
+# 内置中文 / 英文分语种校准语料（无缓存/文本文件时兜底）
+BUILTIN_CALIB_TEXTS_ZH = [
     "你好，请问今天北京的天气怎么样？",
     "好的，没问题，我马上帮你处理。",
-    "帮我把 Wi-Fi 切换到 5G，一会儿见！",
     "北京银行的行长明天上午九点来开会。",
     "展览馆门口有一点儿花儿，非常漂亮。",
     "不要忘记带儿童耳机，路上小心一点儿。",
@@ -80,17 +80,10 @@ BUILTIN_CALIB_TEXTS = [
     "今天最高气温二十八度，最低十六度，微风。",
     "收到，已经为你打开客厅空调并调到二十六度。",
     "请问从这里到上海虹桥火车站大概需要多长时间？",
-    "这个 API 的 latency 太高了，我们检查一下缓存命中率。",
-    "明天上午十点有个 sync meeting，请提前准备好 demo。",
     "二零二六年第一季度营收同比增长百分之十五点六。",
     "他一个人走了很远的路，一直走到天黑才停下来。",
     "买把好雨伞，别等下大雨了再着急出门。",
     "重要的话要重复三遍，千万不要把重量算错了。",
-    "Hello, welcome to AetherTTS streaming voice assistant.",
-    "The meeting moved to three thirty PM on March fourteenth.",
-    "Please check the battery level and switch to low power mode.",
-    "Can you play some relaxing jazz music in the living room?",
-    "Turn off the bedroom lights and set an alarm for seven AM.",
     "我刚收到一封邮件，主题是关于下周项目发布计划。",
     "现在北京时间晚上八点整，祝你度过愉快的一天！",
     "大通道才能支撑物流腾飞，效率提升非常明显。",
@@ -103,6 +96,23 @@ BUILTIN_CALIB_TEXTS = [
     "我想我也不会了，不过我们可以一起查一下资料。",
 ]
 
+BUILTIN_CALIB_TEXTS_EN = [
+    "Hello, welcome to AetherTTS streaming voice assistant.",
+    "Good morning, how is the weather in Seattle today?",
+    "The meeting moved to three thirty PM on March fourteenth.",
+    "Please check the battery level and switch to low power mode.",
+    "Can you play some relaxing jazz music in the living room?",
+    "Turn off the bedroom lights and set an alarm for seven AM.",
+    "Internationalization and pronunciation of heterogeneous systems require careful acoustic streaming.",
+    "In 2026, quarterly throughput increased by 18.5 percent across distributed clusters.",
+    "She walked quietly along the river before returning home for dinner.",
+    "Clear articulation and natural prosody make long technical explanations effortless to follow.",
+    "Please configure the high-performance audio pipeline and verify latency under two threads.",
+    "Unfortunately, the train to Chicago was delayed due to unexpected weather conditions.",
+]
+
+BUILTIN_CALIB_TEXTS = BUILTIN_CALIB_TEXTS_ZH + BUILTIN_CALIB_TEXTS_EN
+
 
 def _set_seed(seed: int):
     random.seed(seed)
@@ -113,7 +123,7 @@ def _set_seed(seed: int):
 
 
 def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") -> List[Path]:
-    """自动发现 Phase 1 特征缓存（优先 v5，其次 v4），返回 `.pt` 列表。"""
+    """自动发现 Phase 1 特征缓存（优先 <root>/cache 及 v5，其次 <root>/datasets），返回 `.pt` 列表。"""
     cand_dirs: List[Path] = []
     if explicit_cache:
         p = Path(explicit_cache).expanduser().resolve()
@@ -121,9 +131,21 @@ def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") ->
             raise FileNotFoundError(f"指定的特征缓存目录不存在: {p}")
         cand_dirs.append(p)
     else:
+        cache_root = root / "cache"
+        if cache_root.exists():
+            for pat in (
+                f"{dataset}_v5_pool",
+                f"{dataset}_v5*",
+                f"*{dataset}*v5*",
+                f"{dataset}_v4*",
+                f"*{dataset}*",
+                "*",
+            ):
+                found = sorted([d for d in cache_root.glob(pat) if d.is_dir()], reverse=True)
+                cand_dirs.extend(found)
         ds_root = root / "datasets"
         if ds_root.exists():
-            # 优先匹配 dataset 名与 v5 缓存
+            # 兼容历史目录布局：匹配 dataset 名与 v5/v4 缓存
             for pat in (
                 f"*{dataset}*/cache*v5*",
                 f"*{dataset}*/features*v5*",
@@ -150,7 +172,7 @@ def _discover_cache_files(root: Path, dataset: str, explicit_cache: str = "") ->
                     return pts
             except Exception:
                 pass
-        pts = sorted([p for p in d.glob("*.pt") if p.name not in ("stats.pt",)])
+        pts = sorted([p for p in d.glob("*.pt") if p.name not in ("stats.pt", "metadata.pt")])
         if pts:
             return pts
     return []
@@ -161,6 +183,7 @@ def _load_text_samples(
     cache_files: List[Path],
     text_file: str = "",
     max_samples: int = 2000,
+    language: str = "bilingual",
 ) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """准备声学 QAD 所需的 (phoneme_ids, lang_ids, boundary_ids) 样本列表。"""
     samples: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -185,12 +208,19 @@ def _load_text_samples(
             raise FileNotFoundError(f"指定的文本语料文件不存在: {tf}")
         texts.extend([ln.strip() for ln in tf.read_text(encoding="utf-8").splitlines() if ln.strip()])
     if not samples and not texts:
-        texts = list(BUILTIN_CALIB_TEXTS)
+        if language == "en":
+            texts = list(BUILTIN_CALIB_TEXTS_EN)
+        elif language == "zh":
+            texts = list(BUILTIN_CALIB_TEXTS_ZH)
+        else:
+            texts = list(BUILTIN_CALIB_TEXTS)
 
     if texts:
         # 优先使用零依赖静态词典前端（若存在），否则回退 aethertts_lib 内置前端
         lex_dir = REPO_ROOT / "onnx_export" / "lexicon"
-        if (lex_dir / "zh_chars.tsv").exists() and (lex_dir / "zh_words.tsv").exists():
+        has_zh_lex = (lex_dir / "zh_chars.tsv").exists() and (lex_dir / "zh_words.tsv").exists()
+        has_en_lex = (lex_dir / "en_words.tsv").exists()
+        if has_zh_lex or (language == "en" and has_en_lex):
             from scripts.lexicon_frontend import LexiconPhonemeFrontend
 
             fe = LexiconPhonemeFrontend(lexicon_dir=lex_dir, vocab=vocab)
@@ -770,15 +800,18 @@ def main():
     ap = argparse.ArgumentParser(description="AetherTTS 两阶段 INT8 W8A32 量化感知蒸馏 (QAD) 脚本")
     ap.add_argument("--root", default="./aethertts_exp", help="训练产物根目录（自动发现 checkpoint 与特征缓存）")
     ap.add_argument("--profile", default="full_quality", help="训练档位名称（如 full_quality / standard_phase1）")
-    ap.add_argument("--dataset", default="bznsyp", help="数据集标识")
-    ap.add_argument("--model", default="E3_chunk_attn_C4_L8", help="声学实验目录前缀")
+    ap.add_argument("--dataset", default="bznsyp", help="数据集标识 (bznsyp / ljspeech / custom_bilingual)")
+    ap.add_argument("--language", default="auto", choices=["auto", "zh", "en", "bilingual"], help="目标语种（auto 根据 dataset 自动推断：bznsyp->zh, ljspeech->en）")
+    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L14_W72）")
+    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=14）")
+    ap.add_argument("--swa-window", type=int, default=None, help="覆写声学左窗口 W（仅用于 --dummy；默认随语种/数据集 zh=48 / en=72）")
     ap.add_argument("--acoustic-ckpt", default="", help="手动指定 FP32 教师声学 checkpoint")
     ap.add_argument("--vocoder-ckpt", default="", help="手动指定 FP32 教师声码器 checkpoint")
     ap.add_argument("--cache-dir", default="", help="手动指定 Phase 1 特征缓存目录 (含 *.pt / metadata.json)")
     ap.add_argument("--text-file", default="", help="可选纯文本语料（每行一句，无特征缓存时用于蒸馏）")
     ap.add_argument("--stage", default="both", choices=["acoustic", "vocoder", "both"], help="执行阶段（默认两阶段 both）")
-    ap.add_argument("--qad-dir", default="", help="QAD checkpoint 保存目录（默认 <root>/qad_w8a32）")
-    ap.add_argument("--out-dir", default="./onnx_export", help="自动导出 W8A32 ONNX 的输出目录")
+    ap.add_argument("--qad-dir", default="", help="QAD checkpoint 保存目录（默认 <root>/qad_w8a32_<dataset>）")
+    ap.add_argument("--out-dir", default="", help="自动导出 W8A32 ONNX 的输出目录（留空时 en 默认 ./onnx_export_en，其余默认 ./onnx_export）")
     ap.add_argument("--no-export-onnx", action="store_true", help="仅保存 QAD PyTorch checkpoint，不自动导出 ONNX")
     ap.add_argument("--export-mode", default="both", choices=["offline", "streaming", "both"], help="自动导出 ONNX 模式")
     ap.add_argument("--ac-steps", type=int, default=800, help="Stage 1 声学 QAD 步数（默认 800）")
@@ -800,15 +833,15 @@ def main():
     _set_seed(args.seed)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     root = Path(args.root).expanduser().resolve()
-    qad_dir = Path(args.qad_dir).expanduser().resolve() if args.qad_dir else (root / "qad_w8a32")
+    qad_dir = Path(args.qad_dir).expanduser().resolve() if args.qad_dir else (root / f"qad_w8a32_{args.dataset}")
     qad_dir.mkdir(parents=True, exist_ok=True)
-    out_dir = Path(args.out_dir).expanduser().resolve()
 
     print("=" * 76)
-    print(f"[QAD] AetherTTS W8A32 INT8 量化感知蒸馏 | stage={args.stage} | device={device}")
+    print(f"[QAD] AetherTTS W8A32 INT8 量化感知蒸馏 | stage={args.stage} | dataset={args.dataset} | device={device}")
     print("=" * 76)
 
     cfg = dict(lib.CFG)
+    cfg["dataset_source"] = args.dataset
     vocab = list(lib.FRONTEND.vocab)
     stats = None
     orig_ac_ckpt = None
@@ -817,7 +850,12 @@ def main():
     teacher_voc = None
 
     if args.dummy:
-        print("[Load] --dummy 模式：初始化随机权重 a10 声学模型与 CausalVocosLite (48h chirp)")
+        eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
+        dummy_la = int(args.lookahead) if args.lookahead is not None else (14 if eff_lang == "en" else 8)
+        dummy_w = int(args.swa_window) if args.swa_window is not None else (72 if eff_lang == "en" else 48)
+        cfg["text_lookahead"] = dummy_la
+        cfg["swa_window"] = dummy_w
+        print(f"[Load] --dummy 模式：初始化随机权重 a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
         stats = {
             "mel_mean": [-4.5] * cfg["n_mels"],
             "mel_std": [2.2] * cfg["n_mels"],
@@ -829,8 +867,8 @@ def main():
                 d_model=cfg["d_model"],
                 n_mels=cfg["n_mels"],
                 k_left=cfg["k_left"],
-                lookahead=8,
-                swa_window=cfg["swa_window"],
+                lookahead=dummy_la,
+                swa_window=dummy_w,
                 chunk_size=cfg["chunk_attn_size"],
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
@@ -855,7 +893,7 @@ def main():
             ac_path = find_acoustic_ckpt(root, args.model, args.profile, args.dataset, args.acoustic_ckpt)
             teacher_ac, ac_cfg, stats, vocab, orig_ac_ckpt = load_acoustic_model(ac_path)
             cfg.update(ac_cfg)
-            print(f"[Load] 教师声学权重: {ac_path} ({lib.count_params_m(teacher_ac):.2f}M)")
+            print(f"[Load] 教师声学权重: {ac_path} ({lib.count_params_m(teacher_ac):.2f}M, L={teacher_ac.lookahead})")
         if args.stage in ("vocoder", "both"):
             orig_voc_path = find_vocoder_ckpt(root, args.profile, args.dataset, args.vocoder_ckpt)
             if orig_voc_path is None:
@@ -866,6 +904,10 @@ def main():
                 f"(dim={teacher_voc.dim}, H={teacher_voc.n_harmonics}, chirp={teacher_voc.use_chirp}, "
                 f"{lib.count_params_m(teacher_voc):.2f}M)"
             )
+        eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
+
+    default_out = "./onnx_export_en" if eff_lang == "en" else "./onnx_export"
+    out_dir = Path(args.out_dir or default_out).expanduser().resolve()
 
     n_mels = teacher_ac.n_mels if teacher_ac is not None else teacher_voc.mel_mean.shape[1]
     if stats is not None and "mel_mean" in stats and "mel_std" in stats:
@@ -884,10 +926,10 @@ def main():
     if cache_files:
         print(f"[Data] 发现特征缓存: {len(cache_files)} 条 ({cache_files[0].parent})")
     else:
-        print("[Data] 未发现特征缓存，使用文本语料 + 教师自蒸馏模式")
+        print(f"[Data] 未发现特征缓存，使用 {eff_lang} 文本语料 + 教师自蒸馏模式")
 
-    text_samples = _load_text_samples(vocab, cache_files, text_file=args.text_file)
-    print(f"[Data] 文本校准样本数: {len(text_samples)}")
+    text_samples = _load_text_samples(vocab, cache_files, text_file=args.text_file, language=eff_lang)
+    print(f"[Data] 文本校准样本数: {len(text_samples)} (lang={eff_lang})")
 
     qad_ac_path: Optional[Path] = None
     qad_voc_path: Optional[Path] = None
@@ -949,6 +991,10 @@ def main():
         cmd = [
             sys.executable,
             str(REPO_ROOT / "scripts" / "export_onnx.py"),
+            "--dataset",
+            str(cfg.get("dataset_source", args.dataset)),
+            "--language",
+            eff_lang,
             "--mode",
             args.export_mode,
             "--out-dir",

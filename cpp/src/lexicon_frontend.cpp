@@ -315,7 +315,8 @@ char32_t LexiconFrontend::NormalizeChar(char32_t cp) {
 }
 
 void LexiconFrontend::Load(const std::vector<std::string>& vocab,
-                           const std::string& lexicon_dir) {
+                           const std::string& lexicon_dir,
+                           const std::string& default_lang) {
   tok2id_.clear();
   for (size_t i = 0; i < vocab.size(); ++i) {
     tok2id_[vocab[i]] = static_cast<int64_t>(i);
@@ -324,6 +325,11 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
   bos_id_ = TokenId("<bos>");
   eos_id_ = TokenId("<eos>");
   unk_id_ = TokenId("<unk>");
+  default_lang_.clear();
+  for (char c : default_lang) {
+    default_lang_.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (default_lang_.empty()) default_lang_ = "bilingual";
 
   zh_char_py_.clear();
   zh_char_freq_.clear();
@@ -333,78 +339,82 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
   max_word_len_ = 2;
 
   double total_freq = 0.0;
+  bool has_zh_chars = false;
+  bool has_zh_words = false;
+  bool has_en = false;
 
-  // 1. Load zh_chars.tsv: char\tfreq\tpinyin
+  // 1. Load zh_chars.tsv: char\tfreq\tpinyin (optional if English-only model)
   {
     std::string path = JoinPath(lexicon_dir, "zh_chars.tsv");
     std::ifstream ifs(path);
-    if (!ifs.is_open()) {
-      throw std::runtime_error("Failed to open Chinese char lexicon: " + path);
-    }
-    std::string line;
-    while (std::getline(ifs, line)) {
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      if (line.empty()) continue;
-      auto t1 = line.find('\t');
-      if (t1 == std::string::npos) continue;
-      auto t2 = line.find('\t', t1 + 1);
-      if (t2 == std::string::npos) continue;
-      auto cps = DecodeUtf8(line.substr(0, t1));
-      if (cps.size() != 1) continue;
-      int32_t fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
-      std::string py = line.substr(t2 + 1);
-      zh_char_py_[cps[0]] = py;
-      zh_char_freq_[cps[0]] = fr;
-      total_freq += static_cast<double>(fr);
+    if (ifs.is_open()) {
+      has_zh_chars = true;
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        auto t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        auto t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        auto cps = DecodeUtf8(line.substr(0, t1));
+        if (cps.size() != 1) continue;
+        int32_t fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
+        std::string py = line.substr(t2 + 1);
+        zh_char_py_[cps[0]] = py;
+        zh_char_freq_[cps[0]] = fr;
+        total_freq += static_cast<double>(fr);
+      }
     }
   }
 
-  // 2. Load zh_words.tsv: word\tfreq[\tpy1 py2 ...]
+  // 2. Load zh_words.tsv: word\tfreq[\tpy1 py2 ...] (optional if English-only model)
   {
     std::string path = JoinPath(lexicon_dir, "zh_words.tsv");
     std::ifstream ifs(path);
-    if (!ifs.is_open()) {
-      throw std::runtime_error("Failed to open Chinese word lexicon: " + path);
-    }
-    std::string line;
-    while (std::getline(ifs, line)) {
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      if (line.empty()) continue;
-      auto t1 = line.find('\t');
-      if (t1 == std::string::npos) continue;
-      std::string w = line.substr(0, t1);
-      auto t2 = line.find('\t', t1 + 1);
-      int32_t fr = 1;
-      WordEntry entry;
-      if (t2 == std::string::npos) {
-        fr = std::max(1, std::stoi(line.substr(t1 + 1)));
-      } else {
-        fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
-        std::istringstream iss(line.substr(t2 + 1));
-        std::string p;
-        while (iss >> p) entry.override_pinyin.push_back(p);
-      }
-      entry.freq = fr;
-      total_freq += static_cast<double>(fr);
+    if (ifs.is_open()) {
+      has_zh_words = true;
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        auto t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        std::string w = line.substr(0, t1);
+        auto t2 = line.find('\t', t1 + 1);
+        int32_t fr = 1;
+        WordEntry entry;
+        if (t2 == std::string::npos) {
+          fr = std::max(1, std::stoi(line.substr(t1 + 1)));
+        } else {
+          fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
+          std::istringstream iss(line.substr(t2 + 1));
+          std::string p;
+          while (iss >> p) entry.override_pinyin.push_back(p);
+        }
+        entry.freq = fr;
+        total_freq += static_cast<double>(fr);
 
-      auto cps = DecodeUtf8(w);
-      if (cps.size() > max_word_len_) max_word_len_ = cps.size();
-      std::string pref;
-      for (size_t k = 0; k < cps.size(); ++k) {
-        pref += EncodeUtf8Char(cps[k]);
-        zh_prefixes_.insert(pref);
+        auto cps = DecodeUtf8(w);
+        if (cps.size() > max_word_len_) max_word_len_ = cps.size();
+        std::string pref;
+        for (size_t k = 0; k < cps.size(); ++k) {
+          pref += EncodeUtf8Char(cps[k]);
+          zh_prefixes_.insert(pref);
+        }
+        zh_words_[std::move(w)] = std::move(entry);
       }
-      zh_words_[std::move(w)] = std::move(entry);
     }
   }
 
   log_total_freq_ = std::log(std::max(total_freq, 1.0));
 
-  // 3. Load en_words.tsv (optional: falls back to letter rules if absent)
+  // 3. Load en_words.tsv (optional for Chinese-only model; required if ZH lexicons absent)
   {
     std::string path = JoinPath(lexicon_dir, "en_words.tsv");
     std::ifstream ifs(path);
     if (ifs.is_open()) {
+      has_en = true;
       std::string line;
       while (std::getline(ifs, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -418,6 +428,22 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
         while (iss >> p) phs.push_back(p);
         if (!phs.empty()) en_words_[std::move(w)] = std::move(phs);
       }
+    }
+  }
+
+  bool has_zh = has_zh_chars && has_zh_words;
+  if (!has_zh && !has_en) {
+    throw std::runtime_error(
+        "Failed to open Chinese (zh_chars.tsv/zh_words.tsv) or English (en_words.tsv) lexicon in: " +
+        lexicon_dir);
+  }
+  if (default_lang_ == "bilingual" || default_lang_ == "auto") {
+    if (has_en && !has_zh) {
+      default_lang_ = "en";
+    } else if (has_zh && !has_en) {
+      default_lang_ = "zh";
+    } else {
+      default_lang_ = "bilingual";
     }
   }
 }
@@ -915,7 +941,7 @@ std::vector<PhonemeToken> LexiconFrontend::TextToTokens(
   // Use SpeculativeStreamingFrontend in one-shot mode (committed_count=0 during
   // full text push) so offline and streaming share the EXACT same normalization
   // and phoneme rules.
-  SpeculativeStreamingFrontend sfe(*this);
+  SpeculativeStreamingFrontend sfe(*this, default_lang_);
   std::vector<PhonemeToken> all;
   auto apply = [&](const std::vector<PhonemeUpdate>& ups) {
     for (const auto& u : ups) {
@@ -938,8 +964,10 @@ std::vector<PhonemeToken> LexiconFrontend::TextToTokens(
 // ============================================================================
 
 SpeculativeStreamingFrontend::SpeculativeStreamingFrontend(
-    const LexiconFrontend& frontend)
-    : fe_(frontend) {
+    const LexiconFrontend& frontend,
+    const std::string& default_lang)
+    : fe_(frontend),
+      default_lang_(default_lang.empty() ? frontend.default_lang() : default_lang) {
   Reset();
 }
 
@@ -1186,13 +1214,14 @@ void SpeculativeStreamingFrontend::ReconcileNumber(
 void SpeculativeStreamingFrontend::FinalizeActive(
     int64_t committed_count,
     std::vector<PhonemeUpdate>& updates) {
-  (void)committed_count;
-  (void)updates;
   if (active_mode_ == ActiveMode::kZh) {
     zh_chars_.clear();
     zh_units_.clear();
     pending_bound_ = 2;
   } else if (active_mode_ == ActiveMode::kEn) {
+    if (!en_word_.empty() && en_emitted_.empty()) {
+      ReconcileEn(committed_count, updates);
+    }
     en_word_.clear();
     en_emitted_.clear();
     pending_bound_ = 2;
@@ -1279,7 +1308,11 @@ std::vector<PhonemeUpdate> SpeculativeStreamingFrontend::PushText(
         FinalizeActive(committed_count, updates);
         active_mode_ = ActiveMode::kNumber;
         num_first_bound_ = pending_bound_;
-        num_is_zh_ = seen_zh_ || !seen_en_;
+        if (default_lang_ == "en" && !seen_zh_) {
+          num_is_zh_ = false;
+        } else {
+          num_is_zh_ = seen_zh_ || !seen_en_;
+        }
         num_str_.clear();
         num_has_percent_ = false;
         num_emitted_.clear();
@@ -1332,13 +1365,11 @@ std::vector<PhonemeUpdate> SpeculativeStreamingFrontend::PushText(
         en_emitted_.clear();
       }
       en_word_.push_back(static_cast<char>(cp));
-      bool next_is_en = false;
       if (i + 1 < cps.size()) {
         char32_t nxt = LexiconFrontend::NormalizeChar(cps[i + 1]);
-        if (IsAsciiAlpha(nxt) || nxt == U'\'' || nxt == U'-') next_is_en = true;
-      }
-      if (!next_is_en) {
-        ReconcileEn(committed_count, updates);
+        if (!(IsAsciiAlpha(nxt) || nxt == U'\'' || nxt == U'-')) {
+          ReconcileEn(committed_count, updates);
+        }
       }
       continue;
     }

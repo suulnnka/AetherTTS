@@ -35,7 +35,8 @@ class LexiconFrontend {
 
   // Initialize vocab from onnx_meta.json and load TSV lexicons from lexicon_dir.
   void Load(const std::vector<std::string>& vocab,
-            const std::string& lexicon_dir);
+            const std::string& lexicon_dir,
+            const std::string& default_lang = "bilingual");
 
   // Full offline text -> (phoneme_ids, lang_ids, boundary_ids) with <bos>..<eos>.
   std::vector<PhonemeToken> TextToTokens(const std::string& utf8_text) const;
@@ -67,6 +68,7 @@ class LexiconFrontend {
   int64_t bos_id() const { return bos_id_; }
   int64_t eos_id() const { return eos_id_; }
   int64_t unk_id() const { return unk_id_; }
+  const std::string& default_lang() const { return default_lang_; }
 
   // Helper utilities exposed for streaming frontend
   static std::vector<char32_t> DecodeUtf8(const std::string& s);
@@ -89,6 +91,7 @@ class LexiconFrontend {
   int64_t bos_id_ = 1;
   int64_t eos_id_ = 2;
   int64_t unk_id_ = 3;
+  std::string default_lang_ = "bilingual";
 
   // Chinese lexicon
   std::unordered_map<char32_t, std::string> zh_char_py_;
@@ -105,13 +108,15 @@ class LexiconFrontend {
 // Zero-delay speculative streaming frontend with uncommitted lookahead patching.
 // Never queues CJK characters: emits phonemes immediately on every character,
 // and emits Patch updates whenever later context alters uncommitted phonemes
-// (polyphones, 一/不 sandhi, 3rd-tone sandhi, erhua, word boundaries, numbers,
-// or streaming English words). Already-committed syllables (ph_start < committed_count)
-// are strictly frozen so already-generated audio is never altered or corrupted.
+// (polyphones, 一/不 sandhi, 3rd-tone sandhi, erhua, word boundaries, or numbers).
+// English words buffer until delimiter/finish to prevent mid-word letter spelling.
+// Already-committed syllables (ph_start < committed_count) are strictly frozen.
 class SpeculativeStreamingFrontend {
  public:
-  explicit SpeculativeStreamingFrontend(const LexiconFrontend& frontend);
+  explicit SpeculativeStreamingFrontend(const LexiconFrontend& frontend,
+                                        const std::string& default_lang = "");
 
+  void SetDefaultLanguage(const std::string& lang) { default_lang_ = lang.empty() ? "bilingual" : lang; }
   void Reset();
 
   // Feed arbitrary UTF-8 text chunk (even 1 byte / 1 char at a time).
@@ -152,6 +157,7 @@ class SpeculativeStreamingFrontend {
                          std::vector<PhonemeUpdate>& updates);
 
   const LexiconFrontend& fe_;
+  std::string default_lang_ = "bilingual";
   std::string utf8_carry_;  // Handles split multi-byte UTF-8 sequences across chunks
   bool bos_emitted_ = false;
   bool finished_ = false;

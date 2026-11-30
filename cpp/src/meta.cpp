@@ -230,6 +230,10 @@ ModelMeta LoadModelMeta(const std::string& meta_json_path) {
   JsonVal root = parser.Parse();
 
   ModelMeta m;
+  if (root.has("language") && root.at("language").type == JsonVal::kStr &&
+      !root.at("language").str.empty()) {
+    m.language = root.at("language").str;
+  }
   m.sample_rate = root.at("sample_rate").as_i32();
   m.n_fft = root.at("n_fft").as_i32();
   m.hop_length = root.at("hop_length").as_i32();

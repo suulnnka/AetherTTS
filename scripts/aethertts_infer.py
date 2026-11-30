@@ -73,17 +73,18 @@ def _torch_load(path: Path):
 
 
 def find_acoustic_ckpt(root, explicit: str = "", prefer_qad: bool = False) -> Path:
-    """声学 checkpoint：prefer_qad 时优先 qad_w8a32/acoustic_qad_w8a32.pt，否则 runs/*/best.pt（无则 latest.pt）。"""
+    """声学 checkpoint：prefer_qad 时优先 qad_w8a32*/acoustic_qad_w8a32.pt，否则 runs/*/best.pt（无则 latest.pt）。"""
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"声学 checkpoint 不存在: {p}")
         return p
+    root_p = Path(root).expanduser().resolve()
     if prefer_qad:
-        qad_p = Path(root).expanduser().resolve() / "qad_w8a32" / "acoustic_qad_w8a32.pt"
-        if qad_p.exists():
-            return qad_p
-    runs_dir = Path(root).expanduser().resolve() / "runs"
+        q_cands = [p / "acoustic_qad_w8a32.pt" for p in sorted(root_p.glob("qad_w8a32*")) if (p / "acoustic_qad_w8a32.pt").exists()]
+        if q_cands:
+            return max(q_cands, key=lambda p: p.stat().st_mtime)
+    runs_dir = root_p / "runs"
     cands = []
     for run_dir in sorted(runs_dir.glob("*")) if runs_dir.exists() else []:
         for fn in ("best.pt", "latest.pt"):
@@ -96,19 +97,22 @@ def find_acoustic_ckpt(root, explicit: str = "", prefer_qad: bool = False) -> Pa
 
 
 def find_vocoder_ckpt(root, ck: dict, explicit: str = "", prefer_qad: bool = False) -> Path:
-    """与声学 checkpoint 配套的声码器：prefer_qad 时优先 qad_w8a32/vocoder_qad_w8a32.pt，否则 vocoder/*/final.pt。"""
+    """与声学 checkpoint 配套的声码器：prefer_qad 时优先 qad_w8a32_<dataset>/vocoder_qad_w8a32.pt，否则 vocoder/*/final.pt。"""
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"声码器 checkpoint 不存在: {p}")
         return p
-    if prefer_qad:
-        qad_p = Path(root).expanduser().resolve() / "qad_w8a32" / "vocoder_qad_w8a32.pt"
-        if qad_p.exists():
-            return qad_p
+    root_p = Path(root).expanduser().resolve()
     cfg = ck["cfg"]
+    ds = cfg.get("dataset_source", "")
+    if prefer_qad:
+        for qdir in ([root_p / f"qad_w8a32_{ds}"] if ds else []) + [root_p / "qad_w8a32"] + sorted(root_p.glob("qad_w8a32*")):
+            qad_p = qdir / "vocoder_qad_w8a32.pt"
+            if qad_p.exists():
+                return qad_p
     run_suffix = cfg.get("run_suffix") or f"{cfg['dataset_source']}_{cfg['profile']}_{ck.get('arch_tag', '')}"
-    voc_dir = Path(root).expanduser().resolve() / "vocoder" / f"causal_vocos_lite_{run_suffix}_L{cfg['vocoder_lookahead']}"
+    voc_dir = root_p / "vocoder" / f"causal_vocos_lite_{run_suffix}_L{cfg['vocoder_lookahead']}"
     for fn in ("final.pt", "latest.pt"):
         if (voc_dir / fn).exists():
             return voc_dir / fn
@@ -292,8 +296,11 @@ class AetherTTS:
         """开启增量流式会话：按标点切分、逐段 push，状态跨段不重置。"""
         return StreamSession(self, speed=speed)
 
-    def warmup(self, text: str = "预热。"):
-        """提前触发前端词典加载与设备内核预热，避免首个真实请求承担冷启动耗时（英文 G2P 需传入含英文的 text）。"""
+    def warmup(self, text: str = None):
+        """提前触发前端词典加载与设备内核预热，避免首个真实请求承担冷启动耗时。"""
+        if text is None:
+            ds = str(self.cfg.get("dataset_source", "")).lower()
+            text = "Hello." if ds == "ljspeech" else "预热。"
         self.synthesize(text)
         for _ in self.stream(text):
             pass
@@ -301,13 +308,13 @@ class AetherTTS:
 
 def main():
     ap = argparse.ArgumentParser(description="AetherTTS inference (supports FP32 / W8A32 QAD): text -> wav.")
-    ap.add_argument("--text", help="要合成的文本（中英混读均可；#1/#2/#3 可手工标注韵律边界）.")
+    ap.add_argument("--text", help="要合成的文本（支持纯中文/纯英文/中英混读；#1/#2/#3 可手工标注韵律边界）.")
     ap.add_argument("--out", default="aethertts_out.wav", help="输出 wav 路径 (default: aethertts_out.wav).")
-    ap.add_argument("--root", default="./aethertts_exp", help="训练产物目录 (datasets / runs / vocoder / qad_w8a32).")
+    ap.add_argument("--root", default="./aethertts_exp", help="训练产物目录 (datasets / runs / vocoder / qad_w8a32*).")
     ap.add_argument("--device", default=None, help="cuda / cpu (默认有 CUDA 则用 CUDA).")
     ap.add_argument("--acoustic-ckpt", default=None, help="声学 checkpoint (默认自动发现最新 best.pt).")
     ap.add_argument("--vocoder-ckpt", default=None, help="声码器 checkpoint (默认自动匹配配套 final.pt).")
-    ap.add_argument("--qad", action="store_true", help="优先加载 <root>/qad_w8a32/ 下的 W8A32 QAD 权重.")
+    ap.add_argument("--qad", action="store_true", help="优先加载 <root>/qad_w8a32*/ 下的 W8A32 QAD 权重.")
     ap.add_argument("--w8a32", action="store_true", help="在 PyTorch 推理前原位模拟 W8A32 逐通道 INT8 舍入.")
     ap.add_argument("--speed", type=float, default=1.0, help="语速倍率 (>1 更快).")
     ap.add_argument("--stream", action="store_true", help="走流式路径并打印首包延迟 / RTF.")
@@ -322,12 +329,11 @@ def main():
                          for fn in fns if (d / fn).exists()]
                 if found:
                     print(f"{sub}/{d.name}: {', '.join(found)}")
-        qad_dir = root / "qad_w8a32"
-        if qad_dir.exists():
+        for qad_dir in sorted(root.glob("qad_w8a32*")):
             qad_found = [f"{fn} ({time.strftime('%Y-%m-%d %H:%M', time.localtime((qad_dir / fn).stat().st_mtime))})"
                          for fn in ("acoustic_qad_w8a32.pt", "vocoder_qad_w8a32.pt") if (qad_dir / fn).exists()]
             if qad_found:
-                print(f"qad_w8a32: {', '.join(qad_found)}")
+                print(f"{qad_dir.name}: {', '.join(qad_found)}")
         return
     if not args.text:
         ap.error("需要 --text（或用 --list 查看 checkpoint）")

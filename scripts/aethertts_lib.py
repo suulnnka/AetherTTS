@@ -28,6 +28,8 @@ STORAGE_ROOT = Path(os.environ.get("AETHER_ROOT", "./aethertts_exp")).expanduser
 LOCAL_WORK = STORAGE_ROOT
 DRIVE_ROOT = STORAGE_ROOT
 _VOC_LA_DEFAULT = int(os.environ.get("AETHER_VOCODER_LOOKAHEAD", "4"))
+_DATASET_DEFAULT = os.environ.get("AETHER_DATASET", "bznsyp")
+_IS_EN_DEFAULT = (_DATASET_DEFAULT == "ljspeech")
 CFG = {
     "seed": 42,
     "sample_rate": 24000,
@@ -39,9 +41,10 @@ CFG = {
     "max_audio_sec": 12.0,
     "d_model": 256,
     "k_left": 3,
-    "swa_window": 48,
-    "chunk_attn_size": 4,
-    "stream_text_chunk": 4,
+    "swa_window": int(os.environ.get("AETHER_SWA_WINDOW", "72" if _IS_EN_DEFAULT else "48")),
+    "chunk_attn_size": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
+    "stream_text_chunk": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
+    "text_lookahead": int(os.environ.get("AETHER_LOOKAHEAD", "14" if _IS_EN_DEFAULT else "8")),
     "stream_mel_first_chunk": max(6, _VOC_LA_DEFAULT + 4),
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
@@ -51,7 +54,7 @@ CFG = {
     "frame_lookahead": int(os.environ.get("AETHER_FRAME_LOOKAHEAD", "2")),
     "vocoder_lookahead": _VOC_LA_DEFAULT,
     "profile": os.environ.get("AETHER_PROFILE", "standard_phase1"),
-    "dataset_source": os.environ.get("AETHER_DATASET", "bznsyp"),
+    "dataset_source": _DATASET_DEFAULT,
 }
 
 # #############################################################################

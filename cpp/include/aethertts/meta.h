@@ -44,6 +44,7 @@ struct QuantizationMeta {
 };
 
 struct ModelMeta {
+  std::string language = "bilingual";
   int32_t sample_rate = 24000;
   int32_t n_fft = 1024;
   int32_t hop_length = 256;

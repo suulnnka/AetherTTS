@@ -108,7 +108,12 @@ def _normalize_char(ch: str) -> str:
 class LexiconPhonemeFrontend:
     """纯标准库静态词典双语前端（零 jieba / pypinyin / g2p_en 依赖）。"""
 
-    def __init__(self, lexicon_dir: Path, vocab: Optional[Sequence[str]] = None):
+    def __init__(
+        self,
+        lexicon_dir: Path,
+        vocab: Optional[Sequence[str]] = None,
+        default_lang: str = "bilingual",
+    ):
         if vocab is None:
             vocab_list = list(SPECIAL_TOKENS)
             vocab_list += [f"zh_{ini}" for ini in ZH_INITIALS]
@@ -128,6 +133,7 @@ class LexiconPhonemeFrontend:
         self.unk_id = self.tok2id["<unk>"]
 
         self.lexicon_dir = Path(lexicon_dir).expanduser().resolve()
+        self.default_lang = str(default_lang or "bilingual").lower()
         self.zh_char_py: Dict[str, str] = {}
         self.zh_char_freq: Dict[str, int] = {}
         self.zh_words: Dict[str, Tuple[int, Optional[List[str]]]] = {}
@@ -143,46 +149,49 @@ class LexiconPhonemeFrontend:
         words_p = self.lexicon_dir / "zh_words.tsv"
         en_p = self.lexicon_dir / "en_words.tsv"
 
-        if not chars_p.exists() or not words_p.exists():
+        has_zh = chars_p.exists() and words_p.exists()
+        has_en = en_p.exists()
+        if not has_zh and not has_en:
             raise FileNotFoundError(
-                f"未找到静态词典文件 ({chars_p} / {words_p})，请先运行: "
+                f"未找到静态词典文件 ({chars_p}/{words_p} 或 {en_p})，请先运行: "
                 f"python scripts/build_lexicon.py --out-dir {self.lexicon_dir}"
             )
 
-        with open(chars_p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 3:
-                    continue
-                ch, fr, py = parts[0], max(1, int(parts[1])), parts[2]
-                self.zh_char_py[ch] = py
-                self.zh_char_freq[ch] = fr
-                total_freq += fr
+        if has_zh:
+            with open(chars_p, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    ch, fr, py = parts[0], max(1, int(parts[1])), parts[2]
+                    self.zh_char_py[ch] = py
+                    self.zh_char_freq[ch] = fr
+                    total_freq += fr
 
-        with open(words_p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 2:
-                    continue
-                w = parts[0]
-                fr = max(1, int(parts[1]))
-                ov = parts[2].split() if len(parts) >= 3 and parts[2] else None
-                self.zh_words[w] = (fr, ov)
-                total_freq += fr
-                if len(w) > self.max_word_len:
-                    self.max_word_len = len(w)
-                for k in range(1, len(w) + 1):
-                    self.zh_prefixes.add(w[:k])
+            with open(words_p, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    w = parts[0]
+                    fr = max(1, int(parts[1]))
+                    ov = parts[2].split() if len(parts) >= 3 and parts[2] else None
+                    self.zh_words[w] = (fr, ov)
+                    total_freq += fr
+                    if len(w) > self.max_word_len:
+                        self.max_word_len = len(w)
+                    for k in range(1, len(w) + 1):
+                        self.zh_prefixes.add(w[:k])
 
         self.log_total_freq = math.log(max(total_freq, 1.0))
 
-        if en_p.exists():
+        if has_en:
             with open(en_p, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.rstrip("\r\n")
@@ -191,6 +200,14 @@ class LexiconPhonemeFrontend:
                     parts = line.split("\t")
                     if len(parts) >= 2:
                         self.en_words[parts[0]] = parts[1].split()
+
+        if self.default_lang in ("bilingual", "auto"):
+            if has_en and not has_zh:
+                self.default_lang = "en"
+            elif has_zh and not has_en:
+                self.default_lang = "zh"
+            else:
+                self.default_lang = "bilingual"
 
     def segment_zh(self, span: str) -> List[Tuple[int, int]]:
         n = len(span)
@@ -553,9 +570,9 @@ class LexiconPhonemeFrontend:
             out = self._int_to_en(int(num_str or "0"))
         return (out + " percent") if is_percent else out
 
-    def text_to_ids(self, text: str) -> Tuple[List[int], List[int], List[int]]:
+    def text_to_ids(self, text: str, default_lang: Optional[str] = None) -> Tuple[List[int], List[int], List[int]]:
         """完整句离线转换（与 SpeculativeStreamingFrontend 共享同一套规则）。"""
-        sfe = SpeculativeStreamingFrontend(self)
+        sfe = SpeculativeStreamingFrontend(self, default_lang=default_lang or self.default_lang)
         buf: List[Tuple[int, int, int]] = []
         for op in sfe.push_text(text, committed_count=0) + sfe.finish(committed_count=0):
             if op[0] == "append":
@@ -578,8 +595,9 @@ class SpeculativeStreamingFrontend:
       - ("patch", from_global_idx, [(pid, lid, bid), ...])
     """
 
-    def __init__(self, frontend: LexiconPhonemeFrontend):
+    def __init__(self, frontend: LexiconPhonemeFrontend, default_lang: Optional[str] = None):
         self.fe = frontend
+        self.default_lang = str(default_lang or getattr(frontend, "default_lang", "bilingual")).lower()
         self.reset()
 
     def reset(self):
@@ -750,12 +768,14 @@ class SpeculativeStreamingFrontend:
         self._emit_tail_reconcile(self.num_ph_start, self.num_emitted, new_toks, updates)
         self.num_emitted = new_toks
 
-    def _finalize_active(self):
+    def _finalize_active(self, committed_count: int = 0, updates: Optional[list] = None):
         if self.active_mode == "zh":
             self.zh_chars.clear()
             self.zh_units.clear()
             self.pending_bound = 2
         elif self.active_mode == "en":
+            if updates is not None and self.en_word and not self.en_emitted:
+                self._reconcile_en(committed_count, updates)
             self.en_word = ""
             self.en_emitted = []
             self.pending_bound = 2
@@ -782,7 +802,7 @@ class SpeculativeStreamingFrontend:
             if self.pending_hash:
                 self.pending_hash = False
                 if ch in "1234":
-                    self._finalize_active()
+                    self._finalize_active(committed_count, updates)
                     if ch != "4":
                         self.pending_bound = max(self.pending_bound, 2 + (ord(ch) - ord("1")))
                     continue
@@ -793,7 +813,7 @@ class SpeculativeStreamingFrontend:
             if _is_cjk(ch):
                 self.seen_zh = True
                 if self.active_mode is not None and self.active_mode != "zh":
-                    self._finalize_active()
+                    self._finalize_active(committed_count, updates)
                 if self.active_mode != "zh":
                     self.active_mode = "zh"
                     self.zh_first_bound = self.pending_bound
@@ -807,10 +827,13 @@ class SpeculativeStreamingFrontend:
 
             if "0" <= ch <= "9":
                 if self.active_mode != "num":
-                    self._finalize_active()
+                    self._finalize_active(committed_count, updates)
                     self.active_mode = "num"
                     self.num_first_bound = self.pending_bound
-                    self.num_is_zh = self.seen_zh or (not self.seen_en)
+                    if self.default_lang == "en" and not self.seen_zh:
+                        self.num_is_zh = False
+                    else:
+                        self.num_is_zh = self.seen_zh or (not self.seen_en)
                     self.num_str = ""
                     self.num_has_percent = False
                     self.num_emitted = []
@@ -828,34 +851,31 @@ class SpeculativeStreamingFrontend:
                 if ch == "%" and not self.num_has_percent:
                     self.num_has_percent = True
                     self._reconcile_number(committed_count, updates)
-                    self._finalize_active()
+                    self._finalize_active(committed_count, updates)
                     continue
                 if ch == "." and "." not in self.num_str:
                     if i + 1 < n and "0" <= _normalize_char(chunk[i + 1]) <= "9":
                         self.num_str += "."
                         continue
-                self._finalize_active()
+                self._finalize_active(committed_count, updates)
 
             if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or (self.active_mode == "en" and ch in ("'", "-")):
                 self.seen_en = True
                 if self.active_mode != "en":
-                    self._finalize_active()
+                    self._finalize_active(committed_count, updates)
                     self.active_mode = "en"
                     self.en_first_bound = self.pending_bound
                     self.en_word = ""
                     self.en_emitted = []
                 self.en_word += ch
-                nxt_en = False
                 if i + 1 < n:
                     nxt = _normalize_char(chunk[i + 1])
-                    if ("a" <= nxt <= "z") or ("A" <= nxt <= "Z") or nxt in ("'", "-"):
-                        nxt_en = True
-                if not nxt_en:
-                    self._reconcile_en(committed_count, updates)
+                    if not (("a" <= nxt <= "z") or ("A" <= nxt <= "Z") or nxt in ("'", "-")):
+                        self._reconcile_en(committed_count, updates)
                 continue
 
             if ch in _PUNC_SET:
-                self._finalize_active()
+                self._finalize_active(committed_count, updates)
                 pid = self.fe.tok2id.get(ch, self.fe.unk_id)
                 if pid != self.fe.unk_id:
                     self._emit_append([(pid, 0, 0)], updates)
@@ -863,7 +883,7 @@ class SpeculativeStreamingFrontend:
                 continue
 
             if self.active_mode in ("en", "num"):
-                self._finalize_active()
+                self._finalize_active(committed_count, updates)
 
         return updates
 
@@ -878,7 +898,7 @@ class SpeculativeStreamingFrontend:
             self._reconcile_en(committed_count, updates)
         elif self.active_mode == "num" and self.num_str:
             self._reconcile_number(committed_count, updates)
-        self._finalize_active()
+        self._finalize_active(committed_count, updates)
         self._emit_append([(self.fe.eos_id, 0, 0)], updates)
         self.finished = True
         return updates
