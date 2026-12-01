@@ -9,11 +9,13 @@ AetherTTS 网页服务的通用 HTTP 层（仅标准库 + numpy）：网页端 +
     engine.stream(text, speed) -> 可迭代的 float32 波形块 (np.ndarray)；无有效音素时在首次迭代抛 ValueError
     engine.synthesize(text, speed) -> float32 波形 (np.ndarray)
     engine.warmup()                      提前完成词典加载 / 设备预热
-    engine.select(backend, precision)    可选：支持按请求选择后端/精度的引擎实现它，返回 (该组合的 engine, 日志标签)
+    engine.select(backend, precision, lang, text)
+                                        可选：支持按请求选择后端/精度/语种的引擎实现它，返回 (该组合的 engine, 日志标签)
+                                        lang 为 None 或 "auto" 时按文本判断
 
     GET  /               网页端 (web/index.html)
-    GET  /api/info       {"sample_rate", "arch_tag", "device", "backend", "max_chars", "speed_range", "options"?}
-    POST /api/tts        {"text", "speed", "backend"?, "precision"?} -> 流式返回裸 PCM (audio/pcm; format=s16le; 单声道)，每个音频块立即写出
+    GET  /api/info       {"sample_rate", "arch_tag", "device", "backend", "max_chars", "speed_range", "options"?, "languages"?}
+    POST /api/tts        {"text", "speed", "lang"?, "backend"?, "precision"?} -> 流式返回裸 PCM (audio/pcm; format=s16le; 单声道)，每个音频块立即写出
     POST /api/tts/wav    同上 -> 合成完毕后返回完整 WAV (PCM_16)
 
 用法见 scripts/aethertts_server.py（PyTorch）与 scripts/aethertts_server_onnx.py（ONNX Runtime）。
@@ -113,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _read_request(self):
-        """返回 (text, speed, sel) 或在出错时已回送 4xx 并返回 None；sel 是请求里的 backend / precision 选择（可为空 dict）。"""
+        """返回 (text, speed, sel) 或在出错时已回送 4xx 并返回 None；sel 是请求里的 backend / precision / lang 选择（可为空 dict）。"""
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -133,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
             speed = float(body.get("speed", 1.0))
             if not (SPEED_RANGE[0] <= speed <= SPEED_RANGE[1]):
                 raise ValueError(f"speed 需在 {SPEED_RANGE[0]} ~ {SPEED_RANGE[1]} 之间")
-            for key in ("backend", "precision"):
+            for key in ("backend", "precision", "lang"):
                 val = body.get(key)
                 if val is not None:
                     if not isinstance(val, str) or not val:
@@ -151,14 +153,14 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return text, speed, sel
 
-    def _pick_engine(self, sel: dict):
-        """返回本次请求使用的 (engine, 日志标签)。带 backend / precision 的请求只有引擎支持选择时才有效。"""
+    def _pick_engine(self, sel: dict, text: str):
+        """返回本次请求使用的 (engine, 日志标签)。带 backend / precision / lang 的请求只有引擎支持选择时才有效。"""
         select = getattr(self.server.engine, "select", None)
         if select is None:  # 单一引擎的服务
             if sel:
-                raise ValueError("该服务不支持选择后端 / 精度")
+                raise ValueError("该服务不支持选择后端 / 精度 / 语种")
             return self.server.engine, ""
-        return select(**sel)  # 未指定的项取服务默认组合
+        return select(**sel, text=text)  # 未指定的项取服务默认组合；lang=auto 按文本判断
 
     # ---- 路由 ----
     def do_GET(self):
@@ -192,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
         text, speed, sel = req
         srv = self.server
         try:
-            eng, tag = self._pick_engine(sel)
+            eng, tag = self._pick_engine(sel, text)
             t0 = time.perf_counter()
             wav = srv.locked_call(eng.synthesize, text, speed)
         except ValueError as e:  # 无效的后端 / 精度组合，或引擎判定无有效音素
@@ -212,8 +214,8 @@ class Handler(BaseHTTPRequestHandler):
         text, speed, sel = req
         srv = self.server
         try:
-            eng, tag = self._pick_engine(sel)
-        except ValueError as e:  # 无效的后端 / 精度组合
+            eng, tag = self._pick_engine(sel, text)
+        except ValueError as e:  # 无效的后端 / 精度 / 语种组合
             self._json(400, {"error": str(e)})
             return
         except (RuntimeError, FileNotFoundError) as e:  # 例如所选后端的权重文件缺失

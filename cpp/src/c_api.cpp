@@ -90,6 +90,41 @@ const char* AetherTtsGetQuantizationScheme(const AetherTtsEngine* engine) {
              : "fp32";
 }
 
+const char* AetherTtsGetLanguage(const AetherTtsEngine* engine) {
+  return (engine && engine->impl) ? engine->impl->meta().language.c_str() : "bilingual";
+}
+
+int32_t AetherTtsTextToPhonemes(const AetherTtsEngine* engine,
+                                const char* utf8_text,
+                                int32_t max_count,
+                                int64_t* phoneme_ids,
+                                int64_t* lang_ids,
+                                int64_t* boundary_ids) {
+  ClearError();
+  if (!engine || !engine->impl || !utf8_text) {
+    SetError("AetherTtsTextToPhonemes: invalid arguments");
+    return -1;
+  }
+  try {
+    const auto toks = engine->impl->frontend().TextToTokens(utf8_text);
+    const int32_t n = static_cast<int32_t>(toks.size());
+    if (max_count >= n && phoneme_ids && lang_ids && boundary_ids) {
+      for (int32_t i = 0; i < n; ++i) {
+        phoneme_ids[i] = toks[i].phoneme_id;
+        lang_ids[i] = toks[i].lang_id;
+        boundary_ids[i] = toks[i].boundary_id;
+      }
+    }
+    return n;
+  } catch (const std::exception& e) {
+    SetError(e.what());
+    return -1;
+  } catch (...) {
+    SetError("Unknown C++ exception in AetherTtsTextToPhonemes");
+    return -1;
+  }
+}
+
 AetherTtsAudio* AetherTtsSynthesize(const AetherTtsEngine* engine,
                                     const char* utf8_text,
                                     float speed) {

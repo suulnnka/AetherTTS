@@ -84,11 +84,11 @@ def _copy_language_lexicon(out_dir: Path, language: str):
     if not src_dir.exists() or src_dir.resolve() == dst_dir.resolve():
         return
     if language == "en":
-        files = ("en_words.tsv",)
+        files = ("en_words.tsv", "en_extra.tsv")
     elif language == "zh":
-        files = ("zh_chars.tsv", "zh_words.tsv")
+        files = ("zh_chars.tsv", "zh_words.tsv", "en_extra.tsv")
     else:
-        files = ("zh_chars.tsv", "zh_words.tsv", "en_words.tsv")
+        files = ("zh_chars.tsv", "zh_words.tsv", "en_words.tsv", "en_extra.tsv")
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied = []
     for fn in files:
@@ -1213,7 +1213,7 @@ def verify_exports(
             q_label = f"{q_scheme.upper()}-QAD" if q_is_qad else q_scheme.upper()
             has_voc_q = has_voc_stream and (out_dir / "vocoder_step.int8.onnx").exists()
             eng_q = AetherONNXStreamingEngine(out_dir, use_int8=True, use_vocoder=has_voc_q, num_threads=2)
-            wav_q, mel_q, st_q = eng_q.synthesize_ids(pids, lids, bids, speed=1.0)
+            _, mel_q, st_q = eng_q.synthesize_ids(pids, lids, bids, speed=1.0)
             ml_min = min(mel_stream.shape[-1], mel_q.shape[-1])
             mel_q_mae = float(np.mean(np.abs(mel_stream[:, :, :ml_min] - mel_q[:, :, :ml_min])))
             voc_snr_str = ""

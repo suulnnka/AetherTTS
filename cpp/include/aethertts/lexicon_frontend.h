@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace aethertts {
@@ -26,6 +27,25 @@ struct PhonemeUpdate {
   int64_t from_global_idx = 0;  // Used when is_patch == true
   std::vector<PhonemeToken> tokens;
 };
+
+// 数字表达式的朗读片段（与 scripts/lexicon_frontend.py normalize_number 一致）
+struct NumSegment {
+  int kind = 0;  // 0: zh 文本, 1: en 词列表, 2: 标点
+  std::string text;
+  std::vector<std::string> words;
+  char punct = 0;
+};
+
+// 数字表达式 -> 朗读片段。raw 可含正负 / 货币前缀、数字段与 . , : / - ~ 分隔符、
+// 以及已并入的后缀（% / °c / °f / ° / st|nd|rd|th / am|pm / s）。
+std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh,
+                                        bool final, const std::string& next_letter,
+                                        const std::string& zh_unit, bool no_liang);
+std::string ZhCardinal(uint64_t n, bool liang);
+std::string EnCardinal(uint64_t n);
+std::string EnOrdinal(uint64_t n);
+std::string EnYear(int n);
+std::string EnDecade(int n);
 
 // Zero-dependency static lexicon + DAG word segmenter + bilingual phoneme G2P.
 // Replaces Python jieba + pypinyin + g2p_en with offline-compiled TSV lexicons.
@@ -55,11 +75,28 @@ class LexiconFrontend {
   std::vector<SyllableUnit> ZhSpanToUnits(const std::vector<char32_t>& chars,
                                           int64_t first_bound) const;
 
-  // Convert an English word (ASCII letters / ' / -) into tokens.
+  // Convert an English word (ASCII letters / ' / - / .) into tokens.
+  // trailing_period: emit a "." token after the word (dotted abbreviation that
+  // turned out to end a sentence); spell: force letter names for "am"/"pm".
   std::vector<PhonemeToken> EnWordToTokens(const std::string& word,
-                                           int64_t first_bound) const;
+                                           int64_t first_bound, bool final = false,
+                                           bool trailing_period = false,
+                                           bool spell = false) const;
 
-  // Normalize a Chinese or English number string (digits + optional decimal + optional '%').
+  // English word -> phoneme names ("en_..."), with "" marking a new prosodic word.
+  void EnWordPhonemes(const std::string& raw, bool spell,
+                      std::vector<std::string>& phs) const;
+
+  // Number expression -> tokens (shared by offline and speculative streaming paths).
+  std::vector<PhonemeToken> NumberTokens(const std::string& raw, bool is_zh,
+                                         bool final, const std::string& next_letter,
+                                         const std::string& zh_unit, bool no_liang,
+                                         int64_t first_bound) const;
+
+  // Debug / test helper: spoken text of a number expression.
+  std::string NormalizeNumberText(const std::string& raw, bool is_zh,
+                                  bool final = true,
+                                  const std::string& zh_unit = "") const;
   std::string NormalizeZhNumber(const std::string& num_str, bool is_percent) const;
   std::string NormalizeEnNumber(const std::string& num_str, bool is_percent) const;
 
@@ -69,6 +106,7 @@ class LexiconFrontend {
   int64_t eos_id() const { return eos_id_; }
   int64_t unk_id() const { return unk_id_; }
   const std::string& default_lang() const { return default_lang_; }
+  bool HasZhLexicon() const { return has_zh_; }
 
   // Helper utilities exposed for streaming frontend
   static std::vector<char32_t> DecodeUtf8(const std::string& s);
@@ -86,12 +124,21 @@ class LexiconFrontend {
   void SplitZhSyllable(const std::string& syl, std::vector<std::string>& out) const;
   bool IsLexicalNonErhua(const std::vector<char32_t>& chars, size_t idx) const;
 
+  // English helpers (mirror scripts/lexicon_frontend.py)
+  void EnPush(std::vector<std::string>& phs, const std::string& arpabets) const;
+  void EnLettersPhonemes(const std::string& s, std::vector<std::string>& phs) const;
+  bool EnLookup(const std::string& w, std::vector<std::string>& phs) const;
+  void EnPart(const std::string& part, std::vector<std::string>& phs) const;
+  bool EnCompoundSplit(const std::string& w, std::vector<std::string>& out) const;
+  void EnDottedPhonemes(const std::string& raw, std::vector<std::string>& phs) const;
+
   std::unordered_map<std::string, int64_t> tok2id_;
   int64_t pad_id_ = 0;
   int64_t bos_id_ = 1;
   int64_t eos_id_ = 2;
   int64_t unk_id_ = 3;
   std::string default_lang_ = "bilingual";
+  bool has_zh_ = false;
 
   // Chinese lexicon
   std::unordered_map<char32_t, std::string> zh_char_py_;
@@ -101,15 +148,16 @@ class LexiconFrontend {
   size_t max_word_len_ = 8;
   double log_total_freq_ = 1.0;
 
-  // English lexicon (lowercase -> ARPAbet tokens without "en_" prefix)
+  // English lexicon (lowercase -> "en_XX" phoneme tokens)
   std::unordered_map<std::string, std::vector<std::string>> en_words_;
 };
 
 // Zero-delay speculative streaming frontend with uncommitted lookahead patching.
 // Never queues CJK characters: emits phonemes immediately on every character,
 // and emits Patch updates whenever later context alters uncommitted phonemes
-// (polyphones, 一/不 sandhi, 3rd-tone sandhi, erhua, word boundaries, or numbers).
-// English words buffer until delimiter/finish to prevent mid-word letter spelling.
+// (polyphones, 一/不 sandhi, 3rd-tone sandhi, erhua, word boundaries).
+// English words and numeric expressions are emitted only once their end is
+// known (no provisional emission that could be committed before a fix-up).
 // Already-committed syllables (ph_start < committed_count) are strictly frozen.
 class SpeculativeStreamingFrontend {
  public:
@@ -146,15 +194,33 @@ class SpeculativeStreamingFrontend {
 
   void EnsureBos(std::vector<PhonemeUpdate>& updates);
   void ReconcileZh(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
-  void ReconcileEn(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
-  void ReconcileNumber(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
-  void FinalizeActive(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
+  void ReconcileEn(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+                   bool final, bool next_is_break, const std::string& next_char);
+  void ReconcileNumber(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+                       bool final, const std::string& next_letter,
+                       const std::string& unit);
+  void FinalizeActive(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+                      bool next_is_break, char32_t next_char);
+  void StartEn(char32_t ch, int64_t committed_count, std::vector<PhonemeUpdate>& updates);
   void EmitRawAppend(const std::vector<PhonemeToken>& toks,
                      std::vector<PhonemeUpdate>& updates);
   void EmitTailReconcile(int64_t base_global_idx,
                          const std::vector<PhonemeToken>& old_tail,
                          const std::vector<PhonemeToken>& new_tail,
                          std::vector<PhonemeUpdate>& updates);
+  void ProcessChar(char32_t ch, char32_t nxt, int64_t committed_count,
+                   std::vector<PhonemeUpdate>& updates, std::vector<char32_t>& work);
+  void NumFeed(char32_t ch, int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+               std::vector<char32_t>& work);
+  void NumFinalize(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+                   const std::string& next_letter);
+  std::string NumUnit() const;
+  std::string NumDigitBody() const;
+  bool NumBodyOpen() const;
+  bool NumCanExtend() const;
+  // 字母后缀试探：返回 (是否合法前缀, 是否已是完整后缀)
+  std::pair<bool, bool> NumSuffixOk(const std::string& cand) const;
+  bool EnCanTakeDot() const;
 
   const LexiconFrontend& fe_;
   std::string default_lang_ = "bilingual";
@@ -166,6 +232,7 @@ class SpeculativeStreamingFrontend {
   bool seen_zh_ = false;
   bool seen_en_ = false;
   bool pending_hash_ = false;  // Tracks '#' for '#1'.. '#4' prosody markers
+  std::string num_prefix_;     // 数字前挂起的符号（- + ± ￥ $ € £）
 
   ActiveMode active_mode_ = ActiveMode::kNone;
 
@@ -176,17 +243,21 @@ class SpeculativeStreamingFrontend {
 
   // Active English word state
   int64_t en_first_bound_ = 4;
-  std::string en_word_;
+  std::string en_word_;  // ASCII letters / ' / - / .（缩写）
   int64_t en_ph_start_ = 0;
   std::vector<PhonemeToken> en_emitted_;
+  bool en_spell_ = false;      // 紧跟数字的 am / pm 按字母读
+  bool en_dot_space_ = false;  // 带句点的缩写之后已经跨过空格
 
-  // Active number state (speculatively emitted & patched as digits/'%' arrive)
+  // Active number state (emitted once finalized; zh unit suffix folded in)
   int64_t num_first_bound_ = 4;
   bool num_is_zh_ = true;
-  std::string num_str_;
-  bool num_has_percent_ = false;
+  bool num_no_liang_ = false;
+  std::string num_raw_;   // 数字表达式原文（前缀 + 数字/分隔符 + 已并入后缀）
+  std::string num_tail_;  // 正试探的尾部字符（英文后缀前缀或中文量词前缀）
   int64_t num_ph_start_ = 0;
   std::vector<PhonemeToken> num_emitted_;
+  bool prev_was_number_ = false;
 
   // Stats
   int64_t speculative_emits_ = 0;

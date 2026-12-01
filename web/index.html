@@ -98,6 +98,9 @@
   <section class="card">
     <textarea id="text" rows="4" placeholder="输入要合成的文本（Enter 发送，Shift + Enter 换行）"></textarea>
     <div class="bar">
+      <label class="opt" id="opt-lang" hidden>语种
+        <select id="lang"></select>
+      </label>
       <label class="opt" id="opt-backend" hidden>后端
         <select id="backend"></select>
       </label>
@@ -133,6 +136,7 @@
     speed: $('speed'), speedVal: $('speed-val'), count: $('count'), list: $('list'),
     info: $('model-info'), clear: $('clear'),
     optBackend: $('opt-backend'), optPrecision: $('opt-precision'), backend: $('backend'), precision: $('precision'),
+    optLang: $('opt-lang'), lang: $('lang'),
   };
   const LEAD = 0.03;       // 排期提前量 (s)
   const PREBUF = 0.10;     // 起播前先攒的音频量 (s)，吸收网络抖动
@@ -148,6 +152,7 @@
   let notice = { text: '就绪', type: 'idle' };
   let lastLen = -1;
   let options = null;         // /api/info 给出的可选后端与精度；null 表示当前服务不支持选择
+  let langs = null;           // /api/info 给出的可用语种 [{id, label}]；null 表示服务不支持选择（或只有一种）
 
   // ---------- 状态显示 ----------
   function setStatus(text, type) {
@@ -195,7 +200,7 @@
     const t0 = performance.now();
     const resp = await fetch('/api/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ text: job.text, speed: job.speed }, job.selection)), signal: job.ctrl.signal,
+      body: JSON.stringify(job.body), signal: job.ctrl.signal,
     });
     if (!resp.ok) {
       const err = await resp.json().catch(() => null);
@@ -280,10 +285,11 @@
     const text = ui.text.value.trim();
     if (!text) { setStatus('请先输入文本', 'error'); ui.text.focus(); return; }
     if (!ensureAudio()) return;
-    const sel = selection();
+    const sel = selection(), lang = langSelection();
     queue.push({
       text, speed: parseFloat(ui.speed.value), ctrl: new AbortController(), received: 0,
-      selection: sel && { backend: sel.backend, precision: sel.precision }, label: sel && sel.label,
+      body: Object.assign({ text, speed: parseFloat(ui.speed.value) }, lang.body, sel && { backend: sel.backend, precision: sel.precision }),
+      label: [lang.label, sel && sel.label].filter(Boolean).join(' · '),
     });
     ui.stop.disabled = false;
     pump();
@@ -310,6 +316,40 @@
     if (!options) return null;
     const b = options.backends.find((x) => x.id === ui.backend.value);
     return { backend: b.id, precision: ui.precision.value, label: `${fmtPrec(ui.precision.value)} · ${b.label}` };
+  }
+
+  // ---------- 语种选择（中 / 英 / 自动；服务提供多种语种时才显示） ----------
+  const PLACEHOLDER = {
+    auto: '输入中文或英文文本，自动识别语种（Enter 发送，Shift + Enter 换行）',
+    zh: '输入要合成的中文文本（Enter 发送，Shift + Enter 换行）',
+    en: 'Type English text to synthesize (Enter to send, Shift + Enter for a new line)',
+  };
+  function setupLanguages(list) {
+    const avail = list.filter((l) => l.available);
+    if (avail.length < 2) return;                      // 只有一种语种时不必显示
+    langs = avail;
+    ui.lang.replaceChildren(
+      Object.assign(document.createElement('option'), { value: 'auto', textContent: '自动检测' }),
+      ...avail.map((l) => Object.assign(document.createElement('option'), { value: l.id, textContent: l.label })),
+    );
+    let saved = '';
+    try { saved = localStorage.getItem('aethertts.lang') || ''; } catch (_) { /* 隐私模式下不可用 */ }
+    ui.lang.value = avail.some((l) => l.id === saved) ? saved : 'auto';
+    ui.optLang.hidden = false;
+    ui.lang.addEventListener('change', () => {
+      try { localStorage.setItem('aethertts.lang', ui.lang.value); } catch (_) { /* 忽略 */ }
+      updatePlaceholder();
+    });
+    updatePlaceholder();
+  }
+  function updatePlaceholder() {
+    const v = langs ? ui.lang.value : 'auto';
+    ui.text.placeholder = PLACEHOLDER[v] || PLACEHOLDER.auto;
+  }
+  function langSelection() {  // 返回请求里要带的 lang 与记录里显示的标签；auto 时不传 lang，由服务按文本判断
+    if (!langs || ui.lang.value === 'auto') return { body: {}, label: '' };
+    const l = langs.find((x) => x.id === ui.lang.value);
+    return { body: { lang: l.id }, label: l.label };
   }
 
   function tick() {  // 忙碌期间的滚动状态 + 电平条 + 字数
@@ -439,6 +479,8 @@
     updateCount();
     if (info.speed_range) { ui.speed.min = info.speed_range[0]; ui.speed.max = info.speed_range[1]; }
     if (info.options) setupOptions(info.options);
+    if (Array.isArray(info.languages)) setupLanguages(info.languages);
+    updatePlaceholder();
     ui.info.textContent = [
       info.arch_tag || 'AetherTTS', info.backend, info.device,
       `${sampleRate / 1000} kHz`, `单次 ≤ ${maxChars} 字`,
