@@ -125,6 +125,13 @@ EN_SENTENCES = [
     "It cost $9.99, €5, £1 and ¥20 at 10:15 on 2026-11-30.",
     "COVID-19 cases rose by 1,234 yesterday, AetherTTS runs at 24 kHz.",
     "Plan A and plan B; A B C test; I AM sure.",
+    "A cat sat on the mat. It is OK. Next, Hi. How are you? Go. Now!",
+    "PyTorch, ONNX, TensorRT, HTTPS, LTE, URI, JSON, YAML and vocoder tokens.",
+    "In 1000, 2100, 2500 and 2999, from the 80s, 1990s to 12/01/2026.",
+    "Call 555-1234 or 1-800-555-0199 at 9am or 9:30am for $1.00 or $0.50.",
+    "Main St. meets St. Louis; U.S.A. to U.K. via CPUs, GPUs, APIs, LLMs and PDFs.",
+    "THIS IS A TEST OF ALL CAPS WITH QUANTIZED UNINITIALIZED EMBEDDINGS.",
+    "The quick brown fox jumps over the lazy dog and runs into the quiet forest.",
 ]
 
 
@@ -231,6 +238,10 @@ class TestNumberEn(unittest.TestCase):
         self.check("1990", "nineteen ninety")
         self.check("1905", "nineteen oh five")
         self.check("1066", "ten sixty six")
+        self.check("1000", "one thousand")
+        self.check("2100", "twenty one hundred")
+        self.check("2500", "twenty five hundred")
+        self.check("2999", "twenty nine ninety nine")
         self.check("3000", "three thousand")
         self.check("007", "zero zero seven")
         self.check("13800138000", "one three eight zero zero one three eight zero zero zero")
@@ -244,28 +255,38 @@ class TestNumberEn(unittest.TestCase):
         self.check("100th", "one hundredth")
         self.check("1990s", "nineteen nineties")
         self.check("90s", "nineties")
+        self.check("80s", "eighties")
         self.check("2000s", "two thousands")
         self.check("2020s", "twenty twenties")
         self.check("12:30", "twelve thirty")
         self.check("9:00", "nine o'clock")
         self.check("9:05", "nine oh five")
         self.check("9:30pm", "nine thirty p m")
+        self.check("9:30am", "nine thirty a m")
         self.check("3pm", "three p m")
 
     def test_date_range_fraction_units(self):
         self.check("2026-11-30", "november thirtieth twenty twenty six")
+        self.check("12/01/2026", "december first twenty twenty six")
         self.check("11/30", "november thirtieth")
         self.check("2026/11", "november twenty twenty six")
+        self.check("555-1234", "five five five , one two three four")
+        self.check("415-555-1234", "four one five , five five five , one two three four")
+        self.check("1-800-555-0199", "one , eight zero zero , five five five , zero one nine nine")
         self.check("3-5", "three to five")
         self.check("10-20%", "ten to twenty percent")
         self.check("3:1", "three to one")
         self.check("1/2", "one half")
         self.check("3/4", "three quarters")
         self.check("5/6", "five sixths")
+        self.check("3/32", "three thirty seconds")
+        self.check("3/100", "three hundredths")
         self.check("-5°c", "minus five degrees celsius")
         self.check("72°f", "seventy two degrees fahrenheit")
         self.check("25°", "twenty five degrees")
         self.check("$9.99", "nine dollars ninety nine cents")
+        self.check("$1.00", "one dollar")
+        self.check("$0.50", "fifty cents")
         self.check("$100", "one hundred dollars")
         self.check("€5", "five euros")
         self.check("£1", "one pound")
@@ -293,6 +314,9 @@ class TestEnglishWords(unittest.TestCase):
         self.assertEqual(fe.en_word_phonemes("IT"), ["en_AY1", "en_T", "en_IY1"])
         self.assertEqual(fe.en_word_phonemes("AM"), ["en_EY1", "en_EH1", "en_M"])
         self.assertEqual(fe.en_word_phonemes("CPU")[0], "en_S")  # 词典里的缩略词读法优先
+        self.assertEqual(fe.en_word_phonemes("CPUs")[-1], "en_Z")  # 缩略词复数不误切
+        self.assertEqual(fe.en_word_phonemes("PDFs")[-1], "en_S")
+        self.assertEqual(fe.en_word_phonemes("OSs")[-2:], ["en_IH0", "en_Z"])
         self.assertEqual(fe.en_word_phonemes("A"), ["en_EY1"])  # 单个大写 A 按字母名
         self.assertEqual(fe.en_word_phonemes("a")[0], "en_AH0")  # 小写 a 是冠词
         self.assertEqual(
@@ -300,7 +324,51 @@ class TestEnglishWords(unittest.TestCase):
             ["en_G", "en_IH1", "en_T", " ", "en_L", "en_AE1", "en_B"],
         )
         self.assertEqual(fe.en_word_phonemes("chatgpt")[0], "en_CH")  # OOV 复合切分 chat + gpt
-        self.assertEqual(fe.en_word_phonemes("xyzzy")[:2], ["en_EH1", "en_K"])  # 兜底字母名
+        self.assertEqual(fe.en_word_phonemes("xyzzy")[:2], ["en_EH1", "en_K"])  # 无元音兜底字母名
+
+    def test_lexicon_fixes_and_oov_g2p(self):
+        fe = _frontend("en")
+        self.assertEqual(fe.en_word_phonemes("token"), ["en_T", "en_OW1", "en_K", "en_AH0", "en_N"])
+        self.assertEqual(fe.en_word_phonemes("PyTorch")[:2], ["en_P", "en_AY1"])
+        self.assertEqual(fe.en_word_phonemes("ONNX"), ["en_AA1", "en_N", "en_IH0", "en_K", "en_S"])
+        self.assertEqual(fe.en_word_phonemes("LTE"), ["en_EH1", "en_L", "en_T", "en_IY1", "en_IY1"])
+        self.assertEqual(fe.en_word_phonemes("HTTPS")[-2:], ["en_EH1", "en_S"])
+        self.assertEqual(fe.en_word_phonemes("vocoder")[:2], ["en_V", "en_OW1"])
+        # 2-tier OOV: morphology + LTS (must NOT spell out letter-by-letter)
+        q_phs = fe.en_word_phonemes("quantized")
+        self.assertNotIn("en_Z", q_phs[:3])
+        self.assertEqual(q_phs[-1], "en_D")
+        u_phs = fe.en_word_phonemes("uninitialized")
+        self.assertEqual(u_phs[:2], ["en_AH2", "en_N"])
+        s_phs = fe.en_word_phonemes("suulnnka")
+        self.assertLess(len(s_phs), 12)  # LTS 音节化而非 8 个字母拼读
+
+    def test_sentence_context_and_boundaries(self):
+        # 9am 中的 a 应读字母 EY1
+        t_am = self.words("9am")
+        self.assertIn("en_EY1", t_am)
+        # 句首 "A cat" 读冠词 AH0；"Plan A" / "A B C" 读字母 EY1
+        self.assertEqual(self.words("A cat")[1], "en_AH0")
+        self.assertEqual(self.words("Plan A")[-2], "en_EY1")
+        self.assertEqual(self.words("A B C")[1], "en_EY1")
+        # 2 字母大写词后句号不被吞掉
+        self.assertIn(".", self.words("It is OK. Next"))
+        self.assertIn(".", self.words("Hi. How"))
+        # St. Louis -> saint vs Main St. -> street
+        self.assertEqual(self.words("St. Louis")[1:5], ["en_S", "en_EY1", "en_N", "en_T"])
+        self.assertEqual(self.words("Main St.")[-6:-1], ["en_S", "en_T", "en_R", "en_IY1", "en_T"])
+        # U.S.A. 后不插假句号
+        self.assertNotIn(".", self.words("U.S.A. to"))
+        # 80s, 不拆成 eighty + s
+        t_80s = self.words("in the 80s,")
+        self.assertIn(",", t_80s)
+        self.assertIn("en_Z", t_80s)
+        # 英文长句流式短语边界 boundary_id=3
+        fe = _frontend("en")
+        _, _, bids = fe.text_to_ids(
+            "The quick brown fox jumps over the lazy dog and runs into the forest.", default_lang="en"
+        )
+        self.assertIn(3, bids)
 
     def test_abbreviations_possessives_contractions(self):
         t = self.words("Mr. Smith, Dr. Jones, e.g. this, u.s. army")

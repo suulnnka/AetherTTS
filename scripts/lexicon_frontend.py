@@ -98,9 +98,9 @@ _EN_LETTER_NAMES = {
 }
 # 带句点缩写 -> 展开（键不含末尾句点；"e.g" / "i.e" / "a.m" / "p.m" 为多点形式）
 _EN_ABBREV = {
-    "mr": "mister", "mrs": "missus", "dr": "doctor", "prof": "professor", "vs": "versus",
+    "mr": "mister", "mrs": "missus", "ms": "ms", "dr": "doctor", "prof": "professor", "vs": "versus",
     "etc": "et cetera", "inc": "incorporated", "ltd": "limited", "co": "company", "no": "number",
-    "mt": "mount", "jr": "junior", "sr": "senior", "ave": "avenue", "blvd": "boulevard", "rd": "road",
+    "st": "street", "mt": "mount", "jr": "junior", "sr": "senior", "ave": "avenue", "blvd": "boulevard", "rd": "road",
     "ct": "court", "dept": "department", "approx": "approximately", "gov": "government", "hr": "hours",
     "jan": "january", "feb": "february", "mar": "march", "apr": "april", "jun": "june", "jul": "july",
     "aug": "august", "sep": "september", "sept": "september", "oct": "october", "nov": "november", "dec": "december",
@@ -113,15 +113,24 @@ _EN_ABBREV_SINGLE = {"us", "usa", "uk", "un", "eu", "dc", "ny", "phd", "md", "ba
 _EN_ABBREV_DOTTED = {"e.g", "i.e", "a.m", "p.m"}
 _EN_ABBREV_NEEDS_NUMBER = {"no"}  # "no." 仅在后面紧跟数字时读 number
 _EN_INITIALISM_PARTS = {"ph", "md", "dj", "mc", "vp"}  # Ph.D. / M.D. 中按字母读的 2 字母段
-# 全大写且 ≤3 字母时仍应按字母读的普通小词（US / IT / AM ...），词典里它们是另一种读法
+# 全大写且 ≤3 字母时仍应按字母读的常见缩略词（排除 IS/TO/GO/IN/ON/OR/AN 等普通虚词，避免全大写句子被逐字母拼读）
 _EN_CAPS_COMMON_WORDS = {
-    "us", "it", "am", "un", "id", "io", "as", "at", "in", "on", "or", "to", "by", "of", "is", "be",
-    "do", "go", "no", "so", "up", "we", "he", "me", "my", "if", "an", "ex", "er", "ms", "pr",
-    "qa", "ap", "ac", "bc", "ad", "bp", "ep", "lp", "oh", "hi", "lo", "re", "im", "um", "uh", "ma", "pa", "ba", "da",
+    "us", "it", "am", "pm", "un", "id", "io", "qa", "pr", "ap", "ac", "bc", "ad", "bp", "ep", "lp",
+    "er", "ms", "ba", "ma", "pa", "dj", "mc", "vp", "os", "ui", "ux", "ip", "tv", "pc", "cd", "ok",
+    "uk", "eu", "dc", "ny", "hr", "ai",
+}
+# 英文长句流式韵律短语界 (boundary_id=3) 触发虚词（距离上次短语界 >=4 词时在词首标 3，训练与推理严格同源）
+_EN_PHRASE_BREAK_WORDS = {
+    "and", "but", "or", "because", "although", "though", "while", "when", "where",
+    "which", "who", "whose", "with", "from", "into", "about", "after", "before",
+    "until", "since", "through", "without", "during", "between", "against", "under",
+    "however", "therefore", "whether",
 }
 # 缩写粘着词（'s / 're ...），仅在整词未命中词典时使用
 _EN_CLITICS = {"d": "D", "ll": "AH0 L", "re": "ER0", "ve": "V", "m": "M"}
 _EN_CLITIC_S_HIZ = ("s", "x", "z", "ch", "sh")  # 词干以这些结尾时 's 读 IH1 Z
+_EN_SIBILANT_PHS = {"en_S", "en_Z", "en_SH", "en_ZH", "en_CH", "en_JH"}
+_EN_VOICELESS_PHS = {"en_P", "en_T", "en_K", "en_F", "en_TH"}
 _EN_NUM_SEPARATORS = ".,:/-~"
 
 # ---------------------------------------------------------------------------
@@ -345,10 +354,10 @@ def _en_ordinal(n: int) -> str:
 
 def _en_year(n: int) -> str:
     hi, lo = n // 100, n % 100
-    if 2010 <= n <= 2099:
-        return f"{_en_cardinal(hi)} {_en_cardinal(lo)}"
-    if n >= 2000:
-        return "two thousand" + ("" if lo == 0 else " " + _en_cardinal(lo))
+    if n % 1000 == 0:
+        return _en_cardinal(n)
+    if 2001 <= n <= 2009:
+        return f"two thousand {_en_cardinal(lo)}"
     if lo == 0:
         return f"{_en_cardinal(hi)} hundred"
     if lo < 10:
@@ -538,7 +547,9 @@ def normalize_number(
         nonlocal unit_consumed
         g = list(gs)
         year = ""
-        if len(g) == 3 or (len(g) == 2 and len(g[0]) == 4):
+        if len(g) == 3 and len(g[2]) == 4 and len(g[0]) <= 2:
+            year = g.pop()  # 美式 MM/DD/YYYY
+        elif len(g) == 3 or (len(g) == 2 and len(g[0]) == 4):
             year, g = g[0], g[1:]
         if is_zh:
             z = ((_zh_digits(year) + "年") if year else "") + _zh_cardinal(int(g[0])) + "月"
@@ -569,7 +580,10 @@ def normalize_number(
         else:
             e = _en_cardinal(a).split()
             ord_words = _en_ordinal(b).split()
-            e.append(ord_words[-1] + ("s" if a > 1 else ""))
+            if len(ord_words) > 1 and ord_words[0] == "one":
+                ord_words = ord_words[1:]
+            ord_words[-1] += "s" if a > 1 else ""
+            e.extend(ord_words)
         pieces.append(("num", "", e))
 
     def ratio_read(gs: List[str]):
@@ -632,12 +646,26 @@ def normalize_number(
                 if i:
                     pieces.append(("punct", ":"))
                 single(g)
+    elif (
+        not is_zh
+        and not (pct or cur or temp or ampm)
+        and all(sp == "-" for sp in seps)
+        and [len(g) for g in groups] in ([3, 4], [3, 3, 4], [1, 3, 3, 4])
+    ):
+        # 美式电话号码（555-1234 / 415-555-1234 / 1-800-555-0199）：按段逐位读
+        for i, g in enumerate(groups):
+            if i:
+                pieces.append(("punct", ","))
+            pieces.append(("num", "", _en_digits(g)))
     elif all(sp == seps[0] for sp in seps) and seps[0] in "-/" and len(groups) in (2, 3):
         sp = seps[0]
         is_date = False
         if len(groups) == 3:
-            y, mo, dd = groups
-            is_date = len(y) == 4 and 1000 <= int(y) <= 2999 and 1 <= int(mo) <= 12 and 1 <= int(dd) <= 31
+            g0, g1, g2 = groups
+            if len(g0) == 4 and 1000 <= int(g0) <= 2999 and 1 <= int(g1) <= 12 and 1 <= int(g2) <= 31:
+                is_date = True
+            elif not is_zh and len(g2) == 4 and 1000 <= int(g2) <= 2999 and 1 <= int(g0) <= 12 and 1 <= int(g1) <= 31:
+                is_date = True  # 美式日期 MM/DD/YYYY 或 MM-DD-YYYY
         elif not (pct or cur or temp or ampm):  # 带百分比 / 货币 / 温度的是数量，不是日期
             a, b = groups
             if len(a) == 4 and 1000 <= int(a) <= 2999 and 1 <= int(b) <= 12:
@@ -648,7 +676,9 @@ def normalize_number(
                 is_date = 1 <= int(a) <= 12 and 1 <= int(b) <= 31 and zh_unit in ("日", "号")  # "11-30号"
         if is_date:
             date_read(groups)
-        elif sp == "/" and len(groups) == 2 and 1 <= int(groups[0]) <= 12 and 2 <= int(groups[1]) <= 12:
+        elif sp == "/" and len(groups) == 2 and 1 <= int(groups[0]) <= 12 and (
+            2 <= int(groups[1]) <= 12 or int(groups[1]) in (16, 20, 32, 64, 100, 1000)
+        ):
             frac_read(groups)
         elif sp == "/":
             ratio_read(groups)
@@ -686,8 +716,13 @@ def normalize_number(
                 zh = zh + ("" if unit_consumed else zh_unit) + _ZH_TEMP.get(temp, "") + _ZH_CUR.get(cur, "")
             else:
                 if cents is not None:
-                    iv = int(groups[0])
-                    en += [cur + ("" if iv == 1 else "s"), _en_cardinal(int(cents)), ("cent" if int(cents) == 1 else "cents")]
+                    iv, cv = int(groups[0]), int(cents)
+                    if cv == 0:
+                        en += [cur + ("" if iv == 1 else "s")]
+                    elif iv == 0:
+                        en = _en_cardinal(cv).split() + [("cent" if cv == 1 else "cents")]
+                    else:
+                        en += [cur + ("" if iv == 1 else "s")] + _en_cardinal(cv).split() + [("cent" if cv == 1 else "cents")]
                 elif cur:
                     iv = int(re.sub(r"\D", "", "".join(groups)) or "0")
                     en += [cur + ("" if (iv == 1 or cur == "yuan") else "s")]
@@ -1052,6 +1087,24 @@ class LexiconPhonemeFrontend:
                 self._en_push(phs, _EN_LETTER_NAMES[ch.lower()].split())
         return phs
 
+    def _en_append_s(self, phs: List[str], stressed_hiz: bool = False) -> None:
+        last = phs[-1] if phs else ""
+        if last in _EN_SIBILANT_PHS:
+            self._en_push(phs, ["IH1", "Z"] if stressed_hiz else ["IH0", "Z"])
+        elif last in _EN_VOICELESS_PHS:
+            self._en_push(phs, ["S"])
+        else:
+            self._en_push(phs, ["Z"])
+
+    def _en_append_ed(self, phs: List[str]) -> None:
+        last = phs[-1] if phs else ""
+        if last in ("en_T", "en_D"):
+            self._en_push(phs, ["IH0", "D"])
+        elif last in _EN_VOICELESS_PHS or last in ("en_S", "en_SH", "en_CH"):
+            self._en_push(phs, ["T"])
+        else:
+            self._en_push(phs, ["D"])
+
     def _en_lookup(self, w: str, phs: List[str]) -> bool:
         """整词 / 连字符 / 所有格 / 粘着形式查词典；命中返回 True 并追加音素。"""
         ent = self.en_words.get(w)
@@ -1073,7 +1126,10 @@ class LexiconPhonemeFrontend:
                 return True
             if stem and cl == "s" and stem in self.en_words:
                 phs.extend(self.en_words[stem])
-                self._en_push(phs, ["IH1", "Z"] if stem.endswith(_EN_CLITIC_S_HIZ) else ["Z"])
+                if stem.endswith(_EN_CLITIC_S_HIZ) or (phs and phs[-1] in _EN_SIBILANT_PHS):
+                    self._en_push(phs, ["IH1", "Z"])
+                else:
+                    self._en_append_s(phs, stressed_hiz=True)
                 return True
         if "-" in w:
             parts: List[str] = []
@@ -1084,7 +1140,7 @@ class LexiconPhonemeFrontend:
                 if not self._en_lookup(part, sub):
                     if not part.isalpha():
                         return False
-                    sub = self._en_letters_phonemes(part)
+                    self._en_part(part, sub)
                 parts.extend(sub)
             if not parts:
                 return False
@@ -1092,11 +1148,310 @@ class LexiconPhonemeFrontend:
             return True
         return False
 
+    def _en_suffix_phonemes(self, w: str) -> Optional[List[str]]:
+        """英文屈折 / 派生后缀还原（quantized / embeddings / tokenization / podcasts 等 OOV 词）。"""
+        if len(w) < 4 or not w.isalpha():
+            return None
+
+        def _stem_lookup(stem: str, allow_e: bool = True, allow_dedup: bool = False, allow_y: bool = False) -> Optional[List[str]]:
+            if len(stem) < 2:
+                return None
+            if stem in self.en_words:
+                return list(self.en_words[stem])
+            if allow_e and (stem + "e") in self.en_words:
+                return list(self.en_words[stem + "e"])
+            if allow_dedup and len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in self.en_words:
+                return list(self.en_words[stem[:-1]])
+            if allow_y and stem.endswith("i") and len(stem) >= 3 and (stem[:-1] + "y") in self.en_words:
+                return list(self.en_words[stem[:-1] + "y"])
+            return None
+
+        # (suffix, arpabet_tuple_or_None_for_special, allow_e, allow_dedup, allow_y)
+        suffix_rules = (
+            ("ization", ("AH0", "Z", "EY1", "SH", "AH0", "N"), True, False, False),
+            ("isation", ("AH0", "Z", "EY1", "SH", "AH0", "N"), True, False, False),
+            ("izing", ("AY2", "Z", "IH0", "NG"), True, False, False),
+            ("ising", ("AY2", "Z", "IH0", "NG"), True, False, False),
+            ("ized", ("AY2", "Z", "D"), True, False, False),
+            ("ised", ("AY2", "Z", "D"), True, False, False),
+            ("ize", ("AY2", "Z"), True, False, False),
+            ("ise", ("AY2", "Z"), True, False, False),
+            ("ation", ("EY1", "SH", "AH0", "N"), True, False, False),
+            ("ingly", ("IH0", "NG", "L", "IY0"), True, True, False),
+            ("iness", ("IY0", "N", "AH0", "S"), False, False, False),
+            ("able", ("AH0", "B", "AH0", "L"), True, True, True),
+            ("ible", ("AH0", "B", "AH0", "L"), True, False, False),
+            ("ment", ("M", "AH0", "N", "T"), True, False, True),
+            ("ness", ("N", "AH0", "S"), True, False, True),
+            ("less", ("L", "AH0", "S"), True, False, True),
+            ("ful", ("F", "AH0", "L"), True, False, True),
+            ("ing", ("IH0", "NG"), True, True, False),
+            ("ers", ("ER0", "Z"), True, True, True),
+            ("est", ("AH0", "S", "T"), True, True, True),
+            ("ity", ("AH0", "T", "IY0"), True, False, False),
+            ("ies", ("IY0", "Z"), False, False, False),
+            ("ed", None, True, True, True),
+            ("er", ("ER0",), True, True, True),
+            ("ly", ("L", "IY0"), True, False, True),
+            ("es", None, True, False, False),
+            ("al", ("AH0", "L"), True, False, False),
+            ("s", None, False, False, False),
+        )
+        for sfx, arpa, allow_e, allow_dedup, allow_y in suffix_rules:
+            if not w.endswith(sfx):
+                continue
+            stem = w[: -len(sfx)]
+            if len(stem) < 2:
+                continue
+            if sfx in ("ies", "iness"):
+                base = self.en_words.get(stem + "y")
+                if base:
+                    out = list(base)
+                    if out and out[-1] in ("en_IY0", "en_IY1", "en_IH0"):
+                        out.pop()
+                    self._en_push(out, arpa)
+                    return out
+                continue
+            base = _stem_lookup(stem, allow_e=allow_e, allow_dedup=allow_dedup, allow_y=allow_y)
+            if base is None:
+                continue
+            if sfx == "ed":
+                self._en_append_ed(base)
+            elif sfx in ("s", "es"):
+                self._en_append_s(base, stressed_hiz=False)
+            else:
+                self._en_push(base, arpa)
+            return base
+        return None
+
+    def _en_morph_phonemes(self, w: str) -> Optional[List[str]]:
+        """词缀派生：先后缀，再前缀 + (词典/后缀)。"""
+        res = self._en_suffix_phonemes(w)
+        if res:
+            return res
+        prefixes = (
+            ("pseudo", ("S", "UW1", "D", "OW0")),
+            ("hyper", ("HH", "AY1", "P", "ER0")),
+            ("super", ("S", "UW1", "P", "ER0")),
+            ("inter", ("IH2", "N", "T", "ER0")),
+            ("under", ("AH1", "N", "D", "ER0")),
+            ("multi", ("M", "AH1", "L", "T", "IY0")),
+            ("micro", ("M", "AY1", "K", "R", "OW2")),
+            ("macro", ("M", "AE1", "K", "R", "OW2")),
+            ("trans", ("T", "R", "AE1", "N", "Z")),
+            ("cyber", ("S", "AY1", "B", "ER0")),
+            ("auto", ("AO1", "T", "OW0")),
+            ("over", ("OW1", "V", "ER0")),
+            ("anti", ("AE1", "N", "T", "IY0")),
+            ("semi", ("S", "EH1", "M", "IY0")),
+            ("tele", ("T", "EH1", "L", "AH0")),
+            ("meta", ("M", "EH1", "T", "AH0")),
+            ("mono", ("M", "AA1", "N", "OW0")),
+            ("pre", ("P", "R", "IY1")),
+            ("non", ("N", "AA1", "N")),
+            ("sub", ("S", "AH1", "B")),
+            ("mis", ("M", "IH0", "S")),
+            ("dis", ("D", "IH0", "S")),
+            ("bio", ("B", "AY1", "OW0")),
+            ("geo", ("JH", "IY1", "OW0")),
+            ("tri", ("T", "R", "AY1")),
+            ("un", ("AH2", "N")),
+            ("re", ("R", "IY1")),
+            ("de", ("D", "IY0")),
+            ("co", ("K", "OW1")),
+            ("bi", ("B", "AY1")),
+        )
+        for pfx, arpa in prefixes:
+            if w.startswith(pfx) and len(w) - len(pfx) >= 3:
+                rest = w[len(pfx) :]
+                tail: Optional[List[str]] = None
+                if rest in self.en_words:
+                    tail = list(self.en_words[rest])
+                else:
+                    tail = self._en_suffix_phonemes(rest)
+                if tail:
+                    out: List[str] = []
+                    self._en_push(out, arpa)
+                    out.extend(tail)
+                    return out
+        return None
+
+    def _en_lts_phonemes(self, w: str) -> Optional[List[str]]:
+        """零依赖规则式英文 Letter-to-Sound (LTS) 兜底，用于含元音的可拼读 OOV 词（如 vocoder / spectrogram / emoji）。"""
+        n = len(w)
+        if n < 3 or not w.isalpha() or not any(c in "aeiou" for c in w):
+            return None
+        vowels = set("aeiou")
+        arpa: List[str] = []
+        vowel_pos: List[int] = []
+        i = 0
+        while i < n:
+            rem = w[i:]
+            # 4 字母组合
+            if rem.startswith("tion"):
+                arpa.extend(["SH", "AH0", "N"])
+                vowel_pos.append(len(arpa) - 2)
+                i += 4
+                continue
+            if rem.startswith("sion"):
+                arpa.extend(["ZH", "AH0", "N"])
+                vowel_pos.append(len(arpa) - 2)
+                i += 4
+                continue
+            if rem.startswith("ough"):
+                arpa.append("OW0")
+                vowel_pos.append(len(arpa) - 1)
+                i += 4
+                continue
+            if rem.startswith("eigh"):
+                arpa.append("EY0")
+                vowel_pos.append(len(arpa) - 1)
+                i += 4
+                continue
+            if rem.startswith("augh"):
+                arpa.append("AO0")
+                vowel_pos.append(len(arpa) - 1)
+                i += 4
+                continue
+            # 3 字母组合
+            if rem.startswith("tch"):
+                arpa.append("CH")
+                i += 3
+                continue
+            if rem.startswith("dge"):
+                arpa.append("JH")
+                i += 3
+                continue
+            if rem.startswith("igh"):
+                arpa.append("AY0")
+                vowel_pos.append(len(arpa) - 1)
+                i += 3
+                continue
+            # 2 字母辅音 / 元音 / r-控制组合
+            if i + 1 < n:
+                dig = w[i : i + 2]
+                if dig == "ch":
+                    arpa.append("CH"); i += 2; continue
+                if dig == "sh":
+                    arpa.append("SH"); i += 2; continue
+                if dig == "th":
+                    arpa.append("TH"); i += 2; continue
+                if dig == "ph":
+                    arpa.append("F"); i += 2; continue
+                if dig == "wh":
+                    arpa.append("W"); i += 2; continue
+                if dig == "ng":
+                    arpa.append("NG"); i += 2; continue
+                if dig == "ck":
+                    arpa.append("K"); i += 2; continue
+                if dig == "qu":
+                    arpa.extend(["K", "W"]); i += 2; continue
+                if i == 0 and dig in ("kn", "gn"):
+                    arpa.append("N"); i += 2; continue
+                if i == 0 and dig == "wr":
+                    arpa.append("R"); i += 2; continue
+                if dig == "gh":
+                    if i == 0:
+                        arpa.append("G")
+                    i += 2; continue
+                if dig in ("ee", "ea", "ie"):
+                    arpa.append("IY0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig in ("oo", "ew", "eu", "uu"):
+                    arpa.append("UW0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "ou":
+                    arpa.append("AW0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "ow":
+                    arpa.append("OW0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig in ("ai", "ay", "ei"):
+                    arpa.append("EY0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "ey":
+                    arpa.append("IY0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig in ("oi", "oy"):
+                    arpa.append("OY0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig in ("au", "aw"):
+                    arpa.append("AO0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "oa":
+                    arpa.append("OW0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "ar" and (i + 2 >= n or w[i + 2] not in vowels):
+                    arpa.extend(["AA0", "R"]); vowel_pos.append(len(arpa) - 2); i += 2; continue
+                if dig in ("er", "ir", "ur") and (i + 2 >= n or w[i + 2] not in vowels):
+                    arpa.append("ER0"); vowel_pos.append(len(arpa) - 1); i += 2; continue
+                if dig == "or" and (i + 2 >= n or w[i + 2] not in vowels):
+                    arpa.extend(["AO0", "R"]); vowel_pos.append(len(arpa) - 2); i += 2; continue
+                if dig[0] == dig[1] and dig[0] not in vowels:
+                    if dig == "cc" and i + 2 < n and w[i + 2] in "eiy":
+                        arpa.extend(["K", "S"]); i += 2; continue
+                    # 跳过重复辅音的第一个，交由下一个单字母产出一次
+                    i += 1; continue
+            ch = w[i]
+            nxt = w[i + 1] if i + 1 < n else ""
+            # 词尾静音 e：拉长前一个短元音
+            if ch == "e" and i == n - 1 and vowel_pos:
+                vp = vowel_pos[-1]
+                if len(arpa) - 1 - vp == 1:
+                    long_map = {"AE0": "EY0", "EH0": "IY0", "IH0": "AY0", "AA0": "OW0", "AH0": "UW0"}
+                    if arpa[vp] in long_map:
+                        arpa[vp] = long_map[arpa[vp]]
+                i += 1
+                continue
+            if ch in vowels:
+                open_syl = (i + 2 < n and nxt not in vowels and w[i + 2] in vowels) or (i == n - 1)
+                if ch == "a":
+                    arpa.append("EY0" if open_syl and i < n - 1 else ("AH0" if i == n - 1 else "AE0"))
+                elif ch == "e":
+                    arpa.append("IY0" if open_syl else "EH0")
+                elif ch == "i":
+                    arpa.append("IY0" if i == n - 1 else ("AY0" if open_syl and i == 0 else "IH0"))
+                elif ch == "o":
+                    arpa.append("OW0" if open_syl else "AA0")
+                else:  # u
+                    arpa.append("UW0" if open_syl else "AH0")
+                vowel_pos.append(len(arpa) - 1)
+            elif ch == "y":
+                if i == 0:
+                    arpa.append("Y")
+                elif i == n - 1:
+                    arpa.append("IY0"); vowel_pos.append(len(arpa) - 1)
+                else:
+                    arpa.append("IH0"); vowel_pos.append(len(arpa) - 1)
+            elif ch == "c":
+                arpa.append("S" if nxt in "eiy" else "K")
+            elif ch == "g":
+                arpa.append("JH" if nxt in "eiy" else "G")
+            elif ch == "x":
+                if i == 0:
+                    arpa.append("Z")
+                else:
+                    arpa.extend(["K", "S"])
+            else:
+                cmap = {
+                    "b": "B", "d": "D", "f": "F", "h": "HH", "j": "JH", "k": "K", "l": "L",
+                    "m": "M", "n": "N", "p": "P", "q": "K", "r": "R", "s": "S", "t": "T",
+                    "v": "V", "w": "W", "z": "Z",
+                }
+                if ch in cmap:
+                    arpa.append(cmap[ch])
+            i += 1
+
+        if not arpa or not vowel_pos:
+            return None
+        # 为第一个元音赋予主重音（0 -> 1）
+        first_v = vowel_pos[0]
+        if arpa[first_v].endswith("0"):
+            arpa[first_v] = arpa[first_v][:-1] + "1"
+        out: List[str] = []
+        self._en_push(out, arpa)
+        return out if out else None
+
     def _en_part(self, part: str, phs: List[str]) -> None:
-        """复合词 / 驼峰切分出的一段：词典 -> 再切分 -> 字母名。"""
+        """复合词 / 驼峰切分出的一段：词典 -> 词缀 -> 复合切分 -> LTS -> 字母名。"""
         if not part:
             return
         if self._en_lookup(part, phs):
+            return
+        morph = self._en_morph_phonemes(part)
+        if morph:
+            phs.extend(morph)
             return
         sub = self._en_compound_split(part)
         if sub:
@@ -1104,20 +1459,22 @@ class LexiconPhonemeFrontend:
                 if not self._en_lookup(p, phs):
                     phs.extend(self._en_letters_phonemes(p))
             return
+        lts = self._en_lts_phonemes(part)
+        if lts:
+            phs.extend(lts)
+            return
         phs.extend(self._en_letters_phonemes(part))
 
     def _en_compound_split(self, w: str) -> Optional[List[str]]:
-        """OOV 小写词按词典词切成 2 段（前段必须是 ≥3 字母的词典词，后段为词典词或 2–4 字母的待拼读段）。"""
+        """OOV 小写词按词典词切成 2 段（仅当两段都在词典内且各 >=3 字母，杜绝切出残片拼字母）。"""
         n = len(w)
         if n < 6 or not w.isalpha():
             return None
         best: Optional[List[str]] = None
-        for k in range(3, n - 1):
+        for k in range(3, n - 2):
             a, b = w[:k], w[k:]
-            if a in self.en_words and (b in self.en_words or 2 <= len(b) <= 4):
-                if best is None or (b in self.en_words and not (best[1] in self.en_words)) or (
-                    (b in self.en_words) == (best[1] in self.en_words) and k > len(best[0])
-                ):
+            if a in self.en_words and b in self.en_words:
+                if best is None or k > len(best[0]):
                     best = [a, b]
         return best
 
@@ -1153,13 +1510,19 @@ class LexiconPhonemeFrontend:
         w = raw.lower()
         if "." in w:
             return self._en_dotted_phonemes(raw)
-        if spell and w in ("am", "pm"):
+        if spell and w in ("a", "am", "pm"):
             return self._en_letters_phonemes(w)
         if w == "a" and raw == "A":
             return self._en_letters_phonemes("a")
         all_caps = raw.isupper() and any(c.isalpha() for c in raw)
         if all_caps and len(w) <= 3 and w in _EN_CAPS_COMMON_WORDS:
             return self._en_letters_phonemes(w)
+        # 全大写缩略词复数：CPUs / GPUs / APIs / LLMs / PDFs / IDs
+        if len(raw) >= 3 and raw[-1] == "s" and raw[:-1].isalpha() and raw[:-1].isupper():
+            stem_phs = self.en_word_phonemes(raw[:-1])
+            if stem_phs:
+                self._en_append_s(stem_phs, stressed_hiz=False)
+                return stem_phs
         if self._en_lookup(w, phs):
             return phs
         if all_caps and len(w) <= 5:
@@ -1175,8 +1538,16 @@ class LexiconPhonemeFrontend:
             for i, p in enumerate(merged):
                 if i:
                     phs.append(" ")
-                self._en_part(p.lower(), phs)
+                if p.isupper() and len(p) <= 5 and p.lower() not in self.en_words:
+                    phs.extend(self._en_letters_phonemes(p))
+                elif p.isupper() and len(p) <= 3 and p.lower() in _EN_CAPS_COMMON_WORDS:
+                    phs.extend(self._en_letters_phonemes(p))
+                else:
+                    self._en_part(p.lower(), phs)
             return phs
+        morph = self._en_morph_phonemes(w)
+        if morph:
+            return morph
         parts = self._en_compound_split(w)
         if parts:
             for i, p in enumerate(parts):
@@ -1184,6 +1555,9 @@ class LexiconPhonemeFrontend:
                     phs.append(" ")
                 self._en_part(p, phs)
             return phs
+        lts = self._en_lts_phonemes(w)
+        if lts:
+            return lts
         return self._en_letters_phonemes(w)
 
     def en_word_to_tokens(
@@ -1219,7 +1593,7 @@ class LexiconPhonemeFrontend:
                     toks.extend(u.tokens)
             elif kind == "en":
                 for i, w in enumerate(val):
-                    toks.extend(self.en_word_to_tokens(w, first_bound=(b if i == 0 else 2)))
+                    toks.extend(self.en_word_to_tokens(w, first_bound=(b if i == 0 else 2), spell=(w == "a")))
             else:
                 pid = self.tok2id.get(val, self.unk_id)
                 if pid != self.unk_id:
@@ -1304,6 +1678,8 @@ class SpeculativeStreamingFrontend:
         self.en_emitted: List[Tuple[int, int, int]] = []
         self.en_spell = False
         self.en_dot_space = False  # 带句点的缩写之后已经跨过空格
+        self.en_cap_a_space = False  # 句首单字母 "A" 之后已跨过空格，等待下一个词首判断冠词/字母名
+        self.en_clause_words = 0  # 当前英文子句中距上次停顿 / 短语界的词数（用于流式 boundary_id=3）
 
         self.num_first_bound = 4
         self.num_is_zh = True
@@ -1411,9 +1787,9 @@ class SpeculativeStreamingFrontend:
     # ---- 英文 ----
     def _reconcile_en(
         self, committed_count: int, updates: list, final: bool = False, next_is_break: bool = False, next_char: str = ""
-    ):
+    ) -> bool:
         if not self.en_word:
-            return
+            return False
         word = self.en_word
         dotted = word.endswith(".")
         core = word.rstrip(".").lower()
@@ -1421,34 +1797,42 @@ class SpeculativeStreamingFrontend:
         if final and dotted and core in _EN_ABBREV_NEEDS_NUMBER and not _is_digit(next_char):
             word = word.rstrip(".")  # "no." 后面不是数字：按普通词处理，句点单独输出
             plain_word = True
-        # 首字母缩写（J. K. Rowling）与短缩写（St. Louis）后面直接跟大写词时，句点属于缩写而非句末
-        initial_like = dotted and not plain_word and len(core) <= 2 and bool(next_char) and next_char.isupper()
+        elif final and dotted and core == "st" and bool(next_char) and next_char.isupper():
+            word = "saint"  # "St. Louis" / "St. Paul" -> saint；"Main St." -> street
+            dotted = False
+        elif final and word == "A" and self.en_cap_a_space and bool(next_char) and next_char.islower():
+            word = "a"  # 句首 "A cat..." 读冠词 AH0；"Plan A" / "A B C" 读字母 EY1
+        # 首字母缩写（J. K. Rowling）后面直接跟大写词时，句点属于缩写而非句末
+        initial_like = dotted and not plain_word and len(core) == 1 and bool(next_char) and next_char.isupper()
         trailing = final and next_is_break and dotted and (plain_word or (core not in _EN_ABBREV and not initial_like))
+        promoted_phrase = (self.en_first_bound == 2 and self.en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
+        eff_bound = 3 if promoted_phrase else self.en_first_bound
         new_toks = self.fe.en_word_to_tokens(
-            word, first_bound=self.en_first_bound, final=final, trailing_period=trailing, spell=self.en_spell
+            word, first_bound=eff_bound, final=final, trailing_period=trailing, spell=self.en_spell
         )
         if not self.en_emitted:
             self.en_ph_start = self.total_emitted
             self._emit_append(new_toks, updates)
             self.en_emitted = new_toks
             self.speculative_emits += 1
-            return
+            return promoted_phrase
         if self.en_ph_start < committed_count:
             if new_toks != self.en_emitted:
                 self.patches_clipped += 1
-            return
+            return promoted_phrase
         self._emit_tail_reconcile(self.en_ph_start, self.en_emitted, new_toks, updates)
         self.en_emitted = new_toks
+        return promoted_phrase
 
     def _en_can_take_dot(self) -> bool:
-        """当前英文词能否把紧随的 '.' 并入（缩写 mr. / 首字母缩写 u.s.）。"""
+        """当前英文词能否把紧随的 '.' 并入（缩写 mr./st./ms. 或首字母缩写 u.s./J./Ph.D.）。"""
         w = self.en_word.lower()
         if not w:
             return False
         if "." not in w:
             if len(w) == 1 and w.isalpha():
                 return True
-            if len(w) == 2 and w.isalpha() and self.en_word[:1].isupper():  # St. / Mt.（首字母大写的短缩写）
+            if w in _EN_INITIALISM_PARTS and self.en_word[:1].isupper():
                 return True
             return w in _EN_ABBREV and w not in _EN_ABBREV_DOTTED
         if w.endswith("."):
@@ -1505,11 +1889,18 @@ class SpeculativeStreamingFrontend:
         self._emit_tail_reconcile(self.num_ph_start, self.num_emitted, new_toks, updates)
         self.num_emitted = new_toks
 
+    def _num_can_merge_decade_s(self) -> bool:
+        return (
+            self.num_tail.lower() == "s"
+            and not self.num_is_zh
+            and bool(self.num_raw)
+            and _is_digit(self.num_raw[-1])
+            and len(self._num_digit_body()) in (2, 4)
+        )
+
     def _num_finalize(self, committed_count: int, updates: list, next_letter: str = ""):
         unit = self._num_unit()
-        digits = self._num_digit_body()
-        if self.num_tail == "s" and not self.num_is_zh and self.num_raw and _is_digit(self.num_raw[-1]) \
-                and len(digits) in (2, 4) and not next_letter:
+        if self._num_can_merge_decade_s() and not next_letter:
             self.num_raw += "s"  # 90s / 1990s：年代后缀在数字结束时并入
             self.num_tail = ""
         if self.num_raw:
@@ -1541,6 +1932,10 @@ class SpeculativeStreamingFrontend:
             self._reconcile_number(committed_count, updates)
             return
         if ch in _EN_NUM_SEPARATORS:
+            if self._num_can_merge_decade_s():
+                self._num_finalize(committed_count, updates)
+                work[:0] = [ch]
+                return
             if self.num_tail or not self._num_body_open():
                 tail, self.num_tail = self.num_tail, ""
                 self._num_finalize(committed_count, updates)
@@ -1593,6 +1988,10 @@ class SpeculativeStreamingFrontend:
             self._num_finalize(committed_count, updates)
             work[:0] = (list(tail) if tail not in _ZH_NUM_UNIT_SET else []) + [ch]
             return
+        if self._num_can_merge_decade_s():
+            self._num_finalize(committed_count, updates)
+            work[:0] = [ch]
+            return
         tail, self.num_tail = self.num_tail, ""
         self._num_finalize(committed_count, updates)
         work[:0] = list(tail) + [ch]
@@ -1603,10 +2002,14 @@ class SpeculativeStreamingFrontend:
             self.zh_chars.clear()
             self.zh_units.clear()
             self.pending_bound = 2
+            self.en_clause_words = 0
         elif self.active_mode == "en":
-            self._reconcile_en(committed_count, updates, final=True, next_is_break=next_is_break, next_char=next_char)
+            promoted = self._reconcile_en(committed_count, updates, final=True, next_is_break=next_is_break, next_char=next_char)
+            self.en_clause_words = 1 if promoted else (self.en_clause_words + 1)
             self.en_word = ""
             self.en_emitted = []
+            self.en_dot_space = False
+            self.en_cap_a_space = False
             self.pending_bound = 2
         elif self.active_mode == "num":
             self._num_finalize(committed_count, updates)
@@ -1619,6 +2022,7 @@ class SpeculativeStreamingFrontend:
         self.en_word = ""
         self.en_emitted = []
         self.en_dot_space = False
+        self.en_cap_a_space = False
         self.en_spell = self.prev_was_number  # 紧跟数字的 am / pm 按字母读
 
     def _process(self, ch: str, nxt: str, committed_count: int, updates: list, work: list):
@@ -1687,19 +2091,25 @@ class SpeculativeStreamingFrontend:
             self.seen_en = True
             if self.active_mode != "en":
                 self._start_en(ch, committed_count, updates)
+            elif self.en_cap_a_space:
+                self._finalize_active(committed_count, updates, next_is_break=True, next_char=ch)
+                self._start_en(ch, committed_count, updates)
             elif self.en_dot_space or ("." in self.en_word and self.en_word.endswith(".")):
                 # 已完成的缩写（mr.）或跨过空格的首字母缩写（J. K.）后跟字母：结束缩写，另起一个词
+                # 注意 U.S.A. 中 "U.S." 未跨空格且属于单字母点串，不应提前截断
                 core = self.en_word.rstrip(".").lower()
-                if self.en_dot_space or core in _EN_ABBREV:
+                is_multi_dot_initial = (not self.en_dot_space) and ("." in core) and (len(core.rsplit(".", 1)[-1]) == 1)
+                if self.en_dot_space or (core in _EN_ABBREV and not is_multi_dot_initial):
                     self._finalize_active(
                         committed_count, updates, next_is_break=self.en_dot_space, next_char=ch
                     )
                     self._start_en(ch, committed_count, updates)
             self.en_word += ch
             self.prev_was_number = False
-            # 只有已经看到词的结束符才发射；分块边界（nxt 为空）处词可能还没写完，不推测
+            # 只有已经看到词的结束符才发射；分块边界（nxt 为空）以及待上下文消歧的带点缩写 / 句首 "A" 不提前推测
             word_cont = _is_alpha(nxt) or nxt in ("'", "-") or (nxt == "." and self._en_can_take_dot())
-            if nxt and not word_cont:
+            defer_ctx = self.en_word.endswith(".") or (self.en_word == "A" and self.en_first_bound == 4)
+            if nxt and not word_cont and not defer_ctx:
                 self._reconcile_en(committed_count, updates)
             return
 
@@ -1709,12 +2119,16 @@ class SpeculativeStreamingFrontend:
             if pid != self.fe.unk_id:
                 self._emit_append([(pid, 0, 0)], updates)
             self.pending_bound = 4
+            self.en_clause_words = 0
             self.prev_was_number = False
             return
 
         if self.active_mode == "en":
             if ch == " " and "." in self.en_word:
-                self.en_dot_space = True  # "no. 5" / "J. K. Rowling"：等下一个非空格字符再定稿
+                self.en_dot_space = True  # "no. 5" / "J. K. Rowling" / "St. Louis"：等下一个非空格字符再定稿
+                return
+            if ch == " " and self.en_word == "A" and self.en_first_bound == 4:
+                self.en_cap_a_space = True  # 句首 "A"：等下一个非空格字符区分 "A cat" 与 "A B C"
                 return
             # 只用当前字符做判断（不能用 nxt），保证逐字 / 整句结果一致
             self._finalize_active(committed_count, updates, next_is_break=True, next_char=ch)

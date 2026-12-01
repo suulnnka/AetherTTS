@@ -140,6 +140,13 @@ _EN_ONES = [
 ]
 _EN_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
 _EN_ORD_SMALL = {1: "first", 2: "second", 3: "third", 5: "fifth", 8: "eighth", 9: "ninth", 12: "twelfth"}
+# 英文长句流式韵律短语界 (boundary_id=3) 触发虚词（与 aethertts_lib.py / lexicon_frontend.py / C++ 严格同源）
+_EN_PHRASE_BREAK_WORDS = {
+    "and", "but", "or", "because", "although", "though", "while", "when", "where",
+    "which", "who", "whose", "with", "from", "into", "about", "after", "before",
+    "until", "since", "through", "without", "during", "between", "against", "under",
+    "however", "therefore", "whether",
+}
 
 NON_ERHUA_WORDS = {
     "儿童", "儿子", "儿女", "儿科", "儿歌", "儿媳", "儿孙", "儿戏", "儿时", "儿茶",
@@ -246,8 +253,10 @@ class BilingualPhonemeFrontend:
         hi, lo = n // 100, n % 100
         if 2010 <= n <= 2099:
             return f"{cls._int_to_en(hi)} {cls._int_to_en(lo)}"
-        if n >= 2000:
+        if 2000 <= n <= 2009:
             return "two thousand" + ("" if lo == 0 else " " + cls._int_to_en(lo))
+        if n >= 2100 or n == 1000:
+            return cls._int_to_en(n)
         if lo == 0:
             return f"{cls._int_to_en(hi)} hundred"
         if lo < 10:
@@ -547,6 +556,7 @@ class BilingualPhonemeFrontend:
         norm = self.normalize_text(raw)
         pattern = re.compile(rf"([\u4e00-\u9fff]+|[A-Za-z][A-Za-z'\-]*|[{re.escape(_BZ_MARK_CHARS)}]|[,\.\?!;:])")
         pending_b = 4
+        en_clause_words = 0
         for m in pattern.finditer(norm):
             seg = m.group(0)
             if seg in _BZ_MARK_CHARS:
@@ -559,12 +569,17 @@ class BilingualPhonemeFrontend:
                     langs.append(1)
                     bounds.append(bd)
                 pending_b = 2
+                en_clause_words = 0
             elif re.match(r"^[A-Za-z]", seg):
-                phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=pending_b)
+                core = seg.strip("'-").lower()
+                promoted = (pending_b == 2 and en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
+                first_b = 3 if promoted else pending_b
+                phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=first_b)
                 for ph, bd in zip(phs, bds):
                     tokens.append(ph if ph in self.tok2id else "<unk>")
                     langs.append(2)
                     bounds.append(bd)
+                en_clause_words = 1 if promoted else (en_clause_words + 1)
                 pending_b = 2
             else:
                 if seg in self.tok2id:
@@ -572,6 +587,7 @@ class BilingualPhonemeFrontend:
                     langs.append(0)
                     bounds.append(0)
                 pending_b = 4
+                en_clause_words = 0
 
         tokens.append("<eos>")
         langs.append(0)

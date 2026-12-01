@@ -113,11 +113,11 @@ const std::unordered_map<std::string, std::string> kEnLetterNames = {
 };
 // 带句点缩写 -> 展开（键不含末尾句点；"e.g" / "i.e" / "a.m" / "p.m" 为多点形式）
 const std::unordered_map<std::string, std::string> kEnAbbrev = {
-    {"mr", "mister"},     {"mrs", "missus"},     {"dr", "doctor"},     {"prof", "professor"},
-    {"vs", "versus"},     {"etc", "et cetera"},  {"inc", "incorporated"},
-    {"ltd", "limited"},   {"co", "company"},     {"no", "number"},     {"mt", "mount"},
-    {"jr", "junior"},     {"sr", "senior"},      {"ave", "avenue"},    {"blvd", "boulevard"},
-    {"rd", "road"},       {"ct", "court"},       {"dept", "department"},
+    {"mr", "mister"},     {"mrs", "missus"},     {"ms", "ms"},         {"dr", "doctor"},
+    {"prof", "professor"}, {"vs", "versus"},     {"etc", "et cetera"}, {"inc", "incorporated"},
+    {"ltd", "limited"},   {"co", "company"},     {"no", "number"},     {"st", "street"},
+    {"mt", "mount"},      {"jr", "junior"},      {"sr", "senior"},     {"ave", "avenue"},
+    {"blvd", "boulevard"}, {"rd", "road"},       {"ct", "court"},      {"dept", "department"},
     {"approx", "approximately"},                 {"gov", "government"}, {"hr", "hours"},
     {"jan", "january"},   {"feb", "february"},   {"mar", "march"},     {"apr", "april"},
     {"jun", "june"},      {"jul", "july"},       {"aug", "august"},
@@ -135,17 +135,25 @@ const std::unordered_set<std::string> kEnInitialismParts = {"ph", "md", "dj", "m
 const std::unordered_set<std::string> kEnAbbrevSingle = {  // 展开结果全是单字母的按字母名读
     "us", "usa", "uk", "un", "eu", "dc", "ny", "phd", "md", "ba", "ma", "mba", "am", "pm",
 };
-// 全大写且 ≤3 字母时仍应按字母读的普通小词（US / IT / AM ...），词典里它们是另一种读法
+// 全大写且 ≤3 字母时仍应按字母读的常见缩略词（排除 IS/TO/GO/IN/ON/OR/AN 等普通虚词）
 const std::unordered_set<std::string> kEnCapsCommonWords = {
-    "us", "it", "am", "un", "id", "io", "as", "at", "in", "on", "or", "to", "by", "of", "is", "be",
-    "do", "go", "no", "so", "up", "we", "he", "me", "my", "if", "an", "ex", "er", "ms", "pr",
-    "qa", "ap", "ac", "bc", "ad", "bp", "ep", "lp", "oh", "hi", "lo", "re", "im", "um", "uh",
-    "ma", "pa", "ba", "da",
+    "us", "it", "am", "pm", "un", "id", "io", "qa", "pr", "ap", "ac", "bc", "ad", "bp", "ep", "lp",
+    "er", "ms", "ba", "ma", "pa", "dj", "mc", "vp", "os", "ui", "ux", "ip", "tv", "pc", "cd", "ok",
+    "uk", "eu", "dc", "ny", "hr", "ai",
+};
+// 英文长句流式韵律短语界 (boundary_id=3) 触发虚词
+const std::unordered_set<std::string> kEnPhraseBreakWords = {
+    "and", "but", "or", "because", "although", "though", "while", "when", "where",
+    "which", "who", "whose", "with", "from", "into", "about", "after", "before",
+    "until", "since", "through", "without", "during", "between", "against", "under",
+    "however", "therefore", "whether",
 };
 // 缩写粘着词（'s / 're ...），仅在整词未命中词典时使用
 const std::unordered_map<std::string, std::string> kEnClitics = {
     {"d", "D"}, {"ll", "AH0 L"}, {"re", "ER0"}, {"ve", "V"}, {"m", "M"},
 };
+const std::unordered_set<std::string> kEnSibilantPhs = {"en_S", "en_Z", "en_SH", "en_ZH", "en_CH", "en_JH"};
+const std::unordered_set<std::string> kEnVoicelessPhs = {"en_P", "en_T", "en_K", "en_F", "en_TH"};
 const std::string kEnNumSeparators = ".,:/-~";
 
 // ---------------------------------------------------------------------------
@@ -571,8 +579,8 @@ std::string EnOrdinal(uint64_t n) {
 
 std::string EnYear(int n) {
   const int hi = n / 100, lo = n % 100;
-  if (2010 <= n && n <= 2099) return EnCardinal(static_cast<uint64_t>(hi)) + " " + EnCardinal(static_cast<uint64_t>(lo));
-  if (n >= 2000) return "two thousand" + std::string(lo == 0 ? "" : " " + EnCardinal(static_cast<uint64_t>(lo)));
+  if (n % 1000 == 0) return EnCardinal(static_cast<uint64_t>(n));
+  if (2001 <= n && n <= 2009) return "two thousand " + EnCardinal(static_cast<uint64_t>(lo));
   if (lo == 0) return EnCardinal(static_cast<uint64_t>(hi)) + " hundred";
   if (lo < 10) return EnCardinal(static_cast<uint64_t>(hi)) + " oh " + EnCardinal(static_cast<uint64_t>(lo));
   return EnCardinal(static_cast<uint64_t>(hi)) + " " + EnCardinal(static_cast<uint64_t>(lo));
@@ -784,7 +792,10 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
 
   auto date_read = [&](std::vector<std::string> gs) {
     std::string year;
-    if (gs.size() == 3 || (gs.size() == 2 && gs[0].size() == 4)) {
+    if (gs.size() == 3 && gs[2].size() == 4 && gs[0].size() <= 2) {
+      year = gs[2];
+      gs.pop_back();  // 美式 MM/DD/YYYY
+    } else if (gs.size() == 3 || (gs.size() == 2 && gs[0].size() == 4)) {
       year = gs[0];
       gs.erase(gs.begin());
     }
@@ -825,7 +836,13 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
     } else {
       p.en = en_card(gs[0]);
       std::vector<std::string> ord_words = SplitWs(EnOrdinal(static_cast<uint64_t>(b)));
-      p.en.push_back(ord_words.back() + (a > 1 ? "s" : ""));
+      if (ord_words.size() > 1 && ord_words[0] == "one") {
+        ord_words.erase(ord_words.begin());
+      }
+      if (!ord_words.empty()) {
+        ord_words.back() += (a > 1 ? "s" : "");
+        p.en.insert(p.en.end(), ord_words.begin(), ord_words.end());
+      }
     }
     pieces.push_back(p);
   };
@@ -844,6 +861,17 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
   };
   auto two_digit_ok = [&](const std::string& g) { return g.size() == 2 && ToInt(g) <= 59; };
   auto is_1_12 = [&](const std::string& g) { const int v = ToInt(g); return v >= 1 && v <= 12; };
+  auto is_us_phone = [&]() {
+    if (is_zh || pct || !cur.empty() || !temp.empty() || !ampm.empty()) return false;
+    if (!std::all_of(seps.begin(), seps.end(), [](char32_t c) { return c == U'-'; })) return false;
+    if (groups.size() == 2) return groups[0].size() == 3 && groups[1].size() == 4;
+    if (groups.size() == 3) return groups[0].size() == 3 && groups[1].size() == 3 && groups[2].size() == 4;
+    if (groups.size() == 4) return groups[0].size() == 1 && groups[1].size() == 3 && groups[2].size() == 3 && groups[3].size() == 4;
+    return false;
+  };
+  auto is_frac_denom = [&](int v) {
+    return (v >= 2 && v <= 12) || v == 16 || v == 20 || v == 32 || v == 64 || v == 100 || v == 1000;
+  };
 
   if (seps.empty()) {
     single(groups[0]);
@@ -914,14 +942,26 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
         single(groups[i]);
       }
     }
+  } else if (is_us_phone()) {
+    for (size_t i = 0; i < groups.size(); ++i) {
+      if (i) pieces.push_back({2, "", {}, U','});
+      NumPiece p;
+      p.kind = 0;
+      p.en = EnDigits(groups[i]);
+      pieces.push_back(p);
+    }
   } else if (SameSep(seps) && (seps[0] == U'-' || seps[0] == U'/') && (groups.size() == 2 || groups.size() == 3)) {
     const char32_t sp = seps[0];
     bool is_date = false;
     if (groups.size() == 3) {
-      const std::string& y = groups[0];
-      const std::string& mo = groups[1];
-      const std::string& dd = groups[2];
-      is_date = y.size() == 4 && ToInt(y) >= 1000 && ToInt(y) <= 2999 && is_1_12(mo) && ToInt(dd) >= 1 && ToInt(dd) <= 31;
+      const std::string& g0 = groups[0];
+      const std::string& g1 = groups[1];
+      const std::string& g2 = groups[2];
+      if (g0.size() == 4 && ToInt(g0) >= 1000 && ToInt(g0) <= 2999 && is_1_12(g1) && ToInt(g2) >= 1 && ToInt(g2) <= 31) {
+        is_date = true;
+      } else if (!is_zh && g2.size() == 4 && ToInt(g2) >= 1000 && ToInt(g2) <= 2999 && is_1_12(g0) && ToInt(g1) >= 1 && ToInt(g1) <= 31) {
+        is_date = true;  // 美式日期 MM/DD/YYYY 或 MM-DD-YYYY
+      }
     } else if (!(pct || !cur.empty() || !temp.empty() || !ampm.empty())) {  // 带百分比 / 货币 / 温度的是数量
       const std::string& a = groups[0];
       const std::string& b = groups[1];
@@ -935,7 +975,7 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
     }
     if (is_date) {
       date_read(groups);
-    } else if (sp == U'/' && groups.size() == 2 && is_1_12(groups[0]) && ToInt(groups[1]) >= 2 && ToInt(groups[1]) <= 12) {
+    } else if (sp == U'/' && groups.size() == 2 && is_1_12(groups[0]) && is_frac_denom(ToInt(groups[1]))) {
       frac_read(groups);
     } else if (sp == U'/') {
       ratio_read(groups);
@@ -991,9 +1031,17 @@ std::vector<NumSegment> NormalizeNumber(const std::string& raw, bool is_zh, bool
       } else {
         if (!cents.empty()) {
           const uint64_t iv = SafeStoull(groups[0]);
-          en.push_back(cur + (iv == 1 ? "" : "s"));
-          AppendWords(en, SplitWs(EnCardinal(SafeStoull(cents))));
-          en.push_back(SafeStoull(cents) == 1 ? "cent" : "cents");
+          const uint64_t cv = SafeStoull(cents);
+          if (cv == 0) {
+            en.push_back(cur + (iv == 1 ? "" : "s"));
+          } else if (iv == 0) {
+            en = SplitWs(EnCardinal(cv));
+            en.push_back(cv == 1 ? "cent" : "cents");
+          } else {
+            en.push_back(cur + (iv == 1 ? "" : "s"));
+            AppendWords(en, SplitWs(EnCardinal(cv)));
+            en.push_back(cv == 1 ? "cent" : "cents");
+          }
         } else if (!cur.empty()) {
           std::string digits;
           for (const auto& g : groups) {
@@ -1644,6 +1692,28 @@ void LexiconFrontend::EnLettersPhonemes(const std::string& s, std::vector<std::s
   }
 }
 
+void LexiconFrontend::EnAppendS(std::vector<std::string>& phs, bool stressed_hiz) const {
+  const std::string last = phs.empty() ? std::string() : phs.back();
+  if (kEnSibilantPhs.count(last) > 0) {
+    EnPush(phs, stressed_hiz ? "IH1 Z" : "IH0 Z");
+  } else if (kEnVoicelessPhs.count(last) > 0) {
+    EnPush(phs, "S");
+  } else {
+    EnPush(phs, "Z");
+  }
+}
+
+void LexiconFrontend::EnAppendEd(std::vector<std::string>& phs) const {
+  const std::string last = phs.empty() ? std::string() : phs.back();
+  if (last == "en_T" || last == "en_D") {
+    EnPush(phs, "IH0 D");
+  } else if (kEnVoicelessPhs.count(last) > 0 || last == "en_S" || last == "en_SH" || last == "en_CH") {
+    EnPush(phs, "T");
+  } else {
+    EnPush(phs, "D");
+  }
+}
+
 bool LexiconFrontend::EnLookup(const std::string& w, std::vector<std::string>& phs) const {
   // 整词 / 孤立单字母 / 所有格 / 粘着形式 / 连字符复合词查词典；命中返回 true 并追加音素
   auto it = en_words_.find(w);
@@ -1677,8 +1747,13 @@ bool LexiconFrontend::EnLookup(const std::string& w, std::vector<std::string>& p
       if (cl == "s") {
         AppendWords(phs, sit->second);
         const bool hiz = EndsWith(stem, "s") || EndsWith(stem, "x") || EndsWith(stem, "z") ||
-                         EndsWith(stem, "ch") || EndsWith(stem, "sh");
-        EnPush(phs, hiz ? "IH1 Z" : "Z");
+                         EndsWith(stem, "ch") || EndsWith(stem, "sh") ||
+                         (!phs.empty() && kEnSibilantPhs.count(phs.back()) > 0);
+        if (hiz) {
+          EnPush(phs, "IH1 Z");
+        } else {
+          EnAppendS(phs, true);
+        }
         return true;
       }
     }
@@ -1694,7 +1769,7 @@ bool LexiconFrontend::EnLookup(const std::string& w, std::vector<std::string>& p
         if (!EnLookup(part, sub)) {
           if (!IsAsciiAlphaStr(part)) return false;
           sub.clear();
-          EnLettersPhonemes(part, sub);
+          EnPart(part, sub);
         }
         AppendWords(parts, sub);
       }
@@ -1708,19 +1783,259 @@ bool LexiconFrontend::EnLookup(const std::string& w, std::vector<std::string>& p
   return false;
 }
 
+bool LexiconFrontend::EnSuffixPhonemes(const std::string& w, std::vector<std::string>& out) const {
+  if (w.size() < 4 || !IsAsciiAlphaStr(w)) return false;
+  auto stem_lookup = [&](const std::string& stem, bool allow_e, bool allow_dedup, bool allow_y,
+                         std::vector<std::string>& base) -> bool {
+    if (stem.size() < 2) return false;
+    auto it = en_words_.find(stem);
+    if (it != en_words_.end()) { base = it->second; return true; }
+    if (allow_e) {
+      it = en_words_.find(stem + "e");
+      if (it != en_words_.end()) { base = it->second; return true; }
+    }
+    if (allow_dedup && stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2]) {
+      it = en_words_.find(stem.substr(0, stem.size() - 1));
+      if (it != en_words_.end()) { base = it->second; return true; }
+    }
+    if (allow_y && stem.size() >= 3 && stem.back() == 'i') {
+      it = en_words_.find(stem.substr(0, stem.size() - 1) + "y");
+      if (it != en_words_.end()) { base = it->second; return true; }
+    }
+    return false;
+  };
+  struct SfxRule { const char* sfx; const char* arpa; bool allow_e; bool allow_dedup; bool allow_y; };
+  static const SfxRule kRules[] = {
+      {"ization", "AH0 Z EY1 SH AH0 N", true, false, false},
+      {"isation", "AH0 Z EY1 SH AH0 N", true, false, false},
+      {"izing", "AY2 Z IH0 NG", true, false, false},
+      {"ising", "AY2 Z IH0 NG", true, false, false},
+      {"ized", "AY2 Z D", true, false, false},
+      {"ised", "AY2 Z D", true, false, false},
+      {"ize", "AY2 Z", true, false, false},
+      {"ise", "AY2 Z", true, false, false},
+      {"ation", "EY1 SH AH0 N", true, false, false},
+      {"ingly", "IH0 NG L IY0", true, true, false},
+      {"iness", "IY0 N AH0 S", false, false, false},
+      {"able", "AH0 B AH0 L", true, true, true},
+      {"ible", "AH0 B AH0 L", true, false, false},
+      {"ment", "M AH0 N T", true, false, true},
+      {"ness", "N AH0 S", true, false, true},
+      {"less", "L AH0 S", true, false, true},
+      {"ful", "F AH0 L", true, false, true},
+      {"ing", "IH0 NG", true, true, false},
+      {"ers", "ER0 Z", true, true, true},
+      {"est", "AH0 S T", true, true, true},
+      {"ity", "AH0 T IY0", true, false, false},
+      {"ies", "IY0 Z", false, false, false},
+      {"ed", nullptr, true, true, true},
+      {"er", "ER0", true, true, true},
+      {"ly", "L IY0", true, false, true},
+      {"es", nullptr, true, false, false},
+      {"al", "AH0 L", true, false, false},
+      {"s", nullptr, false, false, false},
+  };
+  for (const auto& r : kRules) {
+    const std::string sfx(r.sfx);
+    if (!EndsWith(w, sfx)) continue;
+    const std::string stem = w.substr(0, w.size() - sfx.size());
+    if (stem.size() < 2) continue;
+    if (sfx == "ies" || sfx == "iness") {
+      auto it = en_words_.find(stem + "y");
+      if (it != en_words_.end()) {
+        out = it->second;
+        if (!out.empty() && (out.back() == "en_IY0" || out.back() == "en_IY1" || out.back() == "en_IH0")) {
+          out.pop_back();
+        }
+        EnPush(out, r.arpa);
+        return true;
+      }
+      continue;
+    }
+    std::vector<std::string> base;
+    if (!stem_lookup(stem, r.allow_e, r.allow_dedup, r.allow_y, base)) continue;
+    if (sfx == "ed") {
+      EnAppendEd(base);
+    } else if (sfx == "s" || sfx == "es") {
+      EnAppendS(base, false);
+    } else {
+      EnPush(base, r.arpa);
+    }
+    out = std::move(base);
+    return true;
+  }
+  return false;
+}
+
+bool LexiconFrontend::EnMorphPhonemes(const std::string& w, std::vector<std::string>& out) const {
+  if (EnSuffixPhonemes(w, out)) return true;
+  static const std::pair<const char*, const char*> kPrefixes[] = {
+      {"pseudo", "S UW1 D OW0"},   {"hyper", "HH AY1 P ER0"},  {"super", "S UW1 P ER0"},
+      {"inter", "IH2 N T ER0"},    {"under", "AH1 N D ER0"},   {"multi", "M AH1 L T IY0"},
+      {"micro", "M AY1 K R OW2"},  {"macro", "M AE1 K R OW2"}, {"trans", "T R AE1 N Z"},
+      {"cyber", "S AY1 B ER0"},    {"auto", "AO1 T OW0"},      {"over", "OW1 V ER0"},
+      {"anti", "AE1 N T IY0"},     {"semi", "S EH1 M IY0"},    {"tele", "T EH1 L AH0"},
+      {"meta", "M EH1 T AH0"},     {"mono", "M AA1 N OW0"},    {"pre", "P R IY1"},
+      {"non", "N AA1 N"},          {"sub", "S AH1 B"},         {"mis", "M IH0 S"},
+      {"dis", "D IH0 S"},          {"bio", "B AY1 OW0"},       {"geo", "JH IY1 OW0"},
+      {"tri", "T R AY1"},          {"un", "AH2 N"},            {"re", "R IY1"},
+      {"de", "D IY0"},             {"co", "K OW1"},            {"bi", "B AY1"},
+  };
+  for (const auto& kv : kPrefixes) {
+    const std::string pfx(kv.first);
+    if (w.size() >= pfx.size() + 3 && w.compare(0, pfx.size(), pfx) == 0) {
+      const std::string rest = w.substr(pfx.size());
+      std::vector<std::string> tail;
+      auto it = en_words_.find(rest);
+      bool ok = false;
+      if (it != en_words_.end()) {
+        tail = it->second;
+        ok = true;
+      } else {
+        ok = EnSuffixPhonemes(rest, tail);
+      }
+      if (ok && !tail.empty()) {
+        out.clear();
+        EnPush(out, kv.second);
+        AppendWords(out, tail);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool LexiconFrontend::EnLtsPhonemes(const std::string& w, std::vector<std::string>& out) const {
+  const size_t n = w.size();
+  if (n < 3 || !IsAsciiAlphaStr(w)) return false;
+  auto is_v = [](char c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'; };
+  bool has_v = false;
+  for (char c : w) { if (is_v(c)) { has_v = true; break; } }
+  if (!has_v) return false;
+
+  std::vector<std::string> arpa;
+  std::vector<size_t> vowel_pos;
+  size_t i = 0;
+  auto starts_with_at = [&](const char* pat) {
+    const size_t pl = std::strlen(pat);
+    return i + pl <= n && w.compare(i, pl, pat) == 0;
+  };
+  while (i < n) {
+    if (starts_with_at("tion")) { arpa.insert(arpa.end(), {"SH", "AH0", "N"}); vowel_pos.push_back(arpa.size() - 2); i += 4; continue; }
+    if (starts_with_at("sion")) { arpa.insert(arpa.end(), {"ZH", "AH0", "N"}); vowel_pos.push_back(arpa.size() - 2); i += 4; continue; }
+    if (starts_with_at("ough")) { arpa.push_back("OW0"); vowel_pos.push_back(arpa.size() - 1); i += 4; continue; }
+    if (starts_with_at("eigh")) { arpa.push_back("EY0"); vowel_pos.push_back(arpa.size() - 1); i += 4; continue; }
+    if (starts_with_at("augh")) { arpa.push_back("AO0"); vowel_pos.push_back(arpa.size() - 1); i += 4; continue; }
+    if (starts_with_at("tch")) { arpa.push_back("CH"); i += 3; continue; }
+    if (starts_with_at("dge")) { arpa.push_back("JH"); i += 3; continue; }
+    if (starts_with_at("igh")) { arpa.push_back("AY0"); vowel_pos.push_back(arpa.size() - 1); i += 3; continue; }
+    if (i + 1 < n) {
+      const std::string dig = w.substr(i, 2);
+      if (dig == "ch") { arpa.push_back("CH"); i += 2; continue; }
+      if (dig == "sh") { arpa.push_back("SH"); i += 2; continue; }
+      if (dig == "th") { arpa.push_back("TH"); i += 2; continue; }
+      if (dig == "ph") { arpa.push_back("F"); i += 2; continue; }
+      if (dig == "wh") { arpa.push_back("W"); i += 2; continue; }
+      if (dig == "ng") { arpa.push_back("NG"); i += 2; continue; }
+      if (dig == "ck") { arpa.push_back("K"); i += 2; continue; }
+      if (dig == "qu") { arpa.push_back("K"); arpa.push_back("W"); i += 2; continue; }
+      if (i == 0 && (dig == "kn" || dig == "gn")) { arpa.push_back("N"); i += 2; continue; }
+      if (i == 0 && dig == "wr") { arpa.push_back("R"); i += 2; continue; }
+      if (dig == "gh") { if (i == 0) arpa.push_back("G"); i += 2; continue; }
+      if (dig == "ee" || dig == "ea" || dig == "ie") { arpa.push_back("IY0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "oo" || dig == "ew" || dig == "eu" || dig == "uu") { arpa.push_back("UW0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "ou") { arpa.push_back("AW0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "ow") { arpa.push_back("OW0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "ai" || dig == "ay" || dig == "ei") { arpa.push_back("EY0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "ey") { arpa.push_back("IY0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "oi" || dig == "oy") { arpa.push_back("OY0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "au" || dig == "aw") { arpa.push_back("AO0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "oa") { arpa.push_back("OW0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "ar" && (i + 2 >= n || !is_v(w[i + 2]))) { arpa.push_back("AA0"); arpa.push_back("R"); vowel_pos.push_back(arpa.size() - 2); i += 2; continue; }
+      if ((dig == "er" || dig == "ir" || dig == "ur") && (i + 2 >= n || !is_v(w[i + 2]))) { arpa.push_back("ER0"); vowel_pos.push_back(arpa.size() - 1); i += 2; continue; }
+      if (dig == "or" && (i + 2 >= n || !is_v(w[i + 2]))) { arpa.push_back("AO0"); arpa.push_back("R"); vowel_pos.push_back(arpa.size() - 2); i += 2; continue; }
+      if (dig[0] == dig[1] && !is_v(dig[0])) {
+        if (dig == "cc" && i + 2 < n && (w[i + 2] == 'e' || w[i + 2] == 'i' || w[i + 2] == 'y')) {
+          arpa.push_back("K"); arpa.push_back("S"); i += 2; continue;
+        }
+        i += 1; continue;
+      }
+    }
+    const char ch = w[i];
+    const char nxt = (i + 1 < n) ? w[i + 1] : '\0';
+    if (ch == 'e' && i == n - 1 && !vowel_pos.empty()) {
+      const size_t vp = vowel_pos.back();
+      if (arpa.size() - 1 - vp == 1) {
+        if (arpa[vp] == "AE0") arpa[vp] = "EY0";
+        else if (arpa[vp] == "EH0") arpa[vp] = "IY0";
+        else if (arpa[vp] == "IH0") arpa[vp] = "AY0";
+        else if (arpa[vp] == "AA0") arpa[vp] = "OW0";
+        else if (arpa[vp] == "AH0") arpa[vp] = "UW0";
+      }
+      i += 1;
+      continue;
+    }
+    if (is_v(ch)) {
+      const bool open_syl = (i + 2 < n && !is_v(nxt) && is_v(w[i + 2])) || (i == n - 1);
+      if (ch == 'a') arpa.push_back((open_syl && i < n - 1) ? "EY0" : (i == n - 1 ? "AH0" : "AE0"));
+      else if (ch == 'e') arpa.push_back(open_syl ? "IY0" : "EH0");
+      else if (ch == 'i') arpa.push_back(i == n - 1 ? "IY0" : ((open_syl && i == 0) ? "AY0" : "IH0"));
+      else if (ch == 'o') arpa.push_back(open_syl ? "OW0" : "AA0");
+      else arpa.push_back(open_syl ? "UW0" : "AH0");
+      vowel_pos.push_back(arpa.size() - 1);
+    } else if (ch == 'y') {
+      if (i == 0) arpa.push_back("Y");
+      else if (i == n - 1) { arpa.push_back("IY0"); vowel_pos.push_back(arpa.size() - 1); }
+      else { arpa.push_back("IH0"); vowel_pos.push_back(arpa.size() - 1); }
+    } else if (ch == 'c') {
+      arpa.push_back((nxt == 'e' || nxt == 'i' || nxt == 'y') ? "S" : "K");
+    } else if (ch == 'g') {
+      arpa.push_back((nxt == 'e' || nxt == 'i' || nxt == 'y') ? "JH" : "G");
+    } else if (ch == 'x') {
+      if (i == 0) arpa.push_back("Z");
+      else { arpa.push_back("K"); arpa.push_back("S"); }
+    } else {
+      switch (ch) {
+        case 'b': arpa.push_back("B"); break;
+        case 'd': arpa.push_back("D"); break;
+        case 'f': arpa.push_back("F"); break;
+        case 'h': arpa.push_back("HH"); break;
+        case 'j': arpa.push_back("JH"); break;
+        case 'k': arpa.push_back("K"); break;
+        case 'l': arpa.push_back("L"); break;
+        case 'm': arpa.push_back("M"); break;
+        case 'n': arpa.push_back("N"); break;
+        case 'p': arpa.push_back("P"); break;
+        case 'q': arpa.push_back("K"); break;
+        case 'r': arpa.push_back("R"); break;
+        case 's': arpa.push_back("S"); break;
+        case 't': arpa.push_back("T"); break;
+        case 'v': arpa.push_back("V"); break;
+        case 'w': arpa.push_back("W"); break;
+        case 'z': arpa.push_back("Z"); break;
+        default: break;
+      }
+    }
+    i += 1;
+  }
+  if (arpa.empty() || vowel_pos.empty()) return false;
+  std::string& fv = arpa[vowel_pos[0]];
+  if (!fv.empty() && fv.back() == '0') fv.back() = '1';
+  out.clear();
+  for (const auto& p : arpa) EnPush(out, p);
+  return !out.empty();
+}
+
 bool LexiconFrontend::EnCompoundSplit(const std::string& w, std::vector<std::string>& out) const {
-  // OOV 小写词按词典词切成 2 段（前段必须是 ≥3 字母的词典词，后段为词典词或 2–4 字母的待拼读段）
+  // OOV 小写词按词典词切成 2 段（仅当两段都在词典内且各 >=3 字母）
   const size_t n = w.size();
   if (n < 6 || !IsAsciiAlphaStr(w)) return false;
   bool found = false;
   std::string best_a, best_b;
-  for (size_t k = 3; k < n - 1; ++k) {
+  for (size_t k = 3; k < n - 2; ++k) {
     const std::string a = w.substr(0, k), b = w.substr(k);
-    const bool a_in = en_words_.count(a) > 0;
-    const bool b_in = en_words_.count(b) > 0;
-    if (a_in && (b_in || (b.size() >= 2 && b.size() <= 4))) {
-      const bool best_b_in = en_words_.count(best_b) > 0;
-      if (!found || (b_in && !best_b_in) || (b_in == best_b_in && k > best_a.size())) {
+    if (en_words_.count(a) > 0 && en_words_.count(b) > 0) {
+      if (!found || k > best_a.size()) {
         best_a = a;
         best_b = b;
         found = true;
@@ -1733,14 +2048,24 @@ bool LexiconFrontend::EnCompoundSplit(const std::string& w, std::vector<std::str
 }
 
 void LexiconFrontend::EnPart(const std::string& part, std::vector<std::string>& phs) const {
-  // 复合词 / 驼峰切分出的一段：词典 -> 再切分 -> 字母名
+  // 复合词 / 驼峰切分出的一段：词典 -> 词缀 -> 复合切分 -> LTS -> 字母名
   if (part.empty()) return;
   if (EnLookup(part, phs)) return;
+  std::vector<std::string> morph;
+  if (EnMorphPhonemes(part, morph)) {
+    AppendWords(phs, morph);
+    return;
+  }
   std::vector<std::string> sub;
   if (EnCompoundSplit(part, sub)) {
     for (const auto& p : sub) {
       if (!EnLookup(p, phs)) EnLettersPhonemes(p, phs);
     }
+    return;
+  }
+  std::vector<std::string> lts;
+  if (EnLtsPhonemes(part, lts)) {
+    AppendWords(phs, lts);
     return;
   }
   EnLettersPhonemes(part, phs);
@@ -1831,7 +2156,7 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
     EnDottedPhonemes(raw, phs);
     return;
   }
-  if (spell && (w == "am" || w == "pm")) {
+  if (spell && (w == "a" || w == "am" || w == "pm")) {
     EnLettersPhonemes(w, phs);
     return;
   }
@@ -1843,6 +2168,19 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
   if (all_caps && w.size() <= 3 && kEnCapsCommonWords.count(w) > 0) {
     EnLettersPhonemes(w, phs);
     return;
+  }
+  // 全大写缩略词复数：CPUs / GPUs / APIs / LLMs / PDFs / IDs
+  if (raw.size() >= 3 && raw.back() == 's') {
+    const std::string stem = raw.substr(0, raw.size() - 1);
+    if (IsAsciiAlphaStr(stem) && IsAllUpper(stem)) {
+      std::vector<std::string> stem_phs;
+      EnWordPhonemes(stem, false, stem_phs);
+      if (!stem_phs.empty()) {
+        EnAppendS(stem_phs, false);
+        AppendWords(phs, stem_phs);
+        return;
+      }
+    }
   }
   if (EnLookup(w, phs)) return;
   if (all_caps && w.size() <= 5) {
@@ -1866,8 +2204,21 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
     }
     for (size_t i = 0; i < merged.size(); ++i) {
       if (i) phs.push_back(" ");
-      EnPart(LowerAscii(merged[i]), phs);
+      const std::string& mp = merged[i];
+      const std::string mpl = LowerAscii(mp);
+      if (IsAllUpper(mp) && mp.size() <= 5 && en_words_.count(mpl) == 0) {
+        EnLettersPhonemes(mp, phs);
+      } else if (IsAllUpper(mp) && mp.size() <= 3 && kEnCapsCommonWords.count(mpl) > 0) {
+        EnLettersPhonemes(mp, phs);
+      } else {
+        EnPart(mpl, phs);
+      }
     }
+    return;
+  }
+  std::vector<std::string> morph;
+  if (EnMorphPhonemes(w, morph)) {
+    AppendWords(phs, morph);
     return;
   }
   std::vector<std::string> parts;
@@ -1876,6 +2227,11 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
       if (i) phs.push_back(" ");
       EnPart(parts[i], phs);
     }
+    return;
+  }
+  std::vector<std::string> lts;
+  if (EnLtsPhonemes(w, lts)) {
+    AppendWords(phs, lts);
     return;
   }
   EnLettersPhonemes(w, phs);
@@ -1920,7 +2276,7 @@ std::vector<PhonemeToken> LexiconFrontend::NumberTokens(const std::string& raw, 
       }
     } else if (ns.kind == 1) {
       for (size_t i = 0; i < ns.words.size(); ++i) {
-        const auto wt = EnWordToTokens(ns.words[i], i == 0 ? b : 2);
+        const auto wt = EnWordToTokens(ns.words[i], i == 0 ? b : 2, false, false, ns.words[i] == "a");
         toks.insert(toks.end(), wt.begin(), wt.end());
       }
     } else {
@@ -2012,6 +2368,8 @@ void SpeculativeStreamingFrontend::Reset() {
   en_emitted_.clear();
   en_spell_ = false;
   en_dot_space_ = false;
+  en_cap_a_space_ = false;
+  en_clause_words_ = 0;
   num_first_bound_ = 4;
   num_is_zh_ = true;
   num_no_liang_ = false;
@@ -2164,49 +2522,58 @@ void SpeculativeStreamingFrontend::ReconcileZh(int64_t committed_count,
   zh_units_ = std::move(new_units);
 }
 
-void SpeculativeStreamingFrontend::ReconcileEn(int64_t committed_count,
+bool SpeculativeStreamingFrontend::ReconcileEn(int64_t committed_count,
                                                std::vector<PhonemeUpdate>& updates, bool final,
                                                bool next_is_break, const std::string& next_char) {
-  if (en_word_.empty()) return;
+  if (en_word_.empty()) return false;
   std::string word = en_word_;
-  const bool dotted = !word.empty() && word.back() == '.';
+  bool dotted = !word.empty() && word.back() == '.';
   const std::string core = RstripChar(LowerAscii(word), '.');
   bool plain_word = false;
   const bool next_is_digit = next_char.size() == 1 && IsDigitByte(next_char[0]);
+  const bool next_upper = next_char.size() == 1 && std::isupper(static_cast<unsigned char>(next_char[0])) != 0;
+  const bool next_lower = next_char.size() == 1 && std::islower(static_cast<unsigned char>(next_char[0])) != 0;
   if (final && dotted && kEnAbbrevNeedsNumber.count(core) > 0 && !next_is_digit) {
     word = RstripChar(word, '.');  // "no." 后面不是数字：按普通词处理，句点单独输出
     plain_word = true;
+  } else if (final && dotted && core == "st" && next_upper) {
+    word = "saint";  // "St. Louis" -> saint；"Main St." -> street
+    dotted = false;
+  } else if (final && word == "A" && en_cap_a_space_ && next_lower) {
+    word = "a";  // 句首 "A cat..." 读冠词 AH0；"Plan A" / "A B C" 读字母 EY1
   }
-  // 首字母缩写（J. K. Rowling）与短缩写（St. Louis）后面直接跟大写词时，句点属于缩写而非句末
-  const bool next_upper = next_char.size() == 1 && std::isupper(static_cast<unsigned char>(next_char[0])) != 0;
-  const bool initial_like = dotted && !plain_word && core.size() <= 2 && next_upper;
+  // 首字母缩写（J. K. Rowling）后面直接跟大写词时，句点属于缩写而非句末
+  const bool initial_like = dotted && !plain_word && core.size() == 1 && next_upper;
   const bool trailing = final && next_is_break && dotted &&
                         (plain_word || (kEnAbbrev.count(core) == 0 && !initial_like));
-  auto new_toks = fe_.EnWordToTokens(word, en_first_bound_, final, trailing, en_spell_);
+  const bool promoted_phrase = (en_first_bound_ == 2 && en_clause_words_ >= 4 && kEnPhraseBreakWords.count(core) > 0);
+  const int64_t eff_bound = promoted_phrase ? 3 : en_first_bound_;
+  auto new_toks = fe_.EnWordToTokens(word, eff_bound, final, trailing, en_spell_);
   if (en_emitted_.empty()) {
     en_ph_start_ = total_emitted_;
     EmitRawAppend(new_toks, updates);
     en_emitted_ = std::move(new_toks);
     speculative_emits_ += 1;
-    return;
+    return promoted_phrase;
   }
   if (en_ph_start_ < committed_count) {
     // Word already began committing; don't corrupt mid-word phonemes
     if (new_toks != en_emitted_) patches_clipped_ += 1;
-    return;
+    return promoted_phrase;
   }
   EmitTailReconcile(en_ph_start_, en_emitted_, new_toks, updates);
   en_emitted_ = std::move(new_toks);
+  return promoted_phrase;
 }
 
 bool SpeculativeStreamingFrontend::EnCanTakeDot() const {
-  // 当前英文词能否把紧随的 '.' 并入（缩写 mr. / 首字母缩写 u.s.）
+  // 当前英文词能否把紧随的 '.' 并入（缩写 mr./st./ms. 或首字母缩写 u.s./J./Ph.D.）
   const std::string w = LowerAscii(en_word_);
   if (w.empty()) return false;
   if (w.find('.') == std::string::npos) {
     if (w.size() == 1 && IsAsciiAlphaStr(w)) return true;
-    if (w.size() == 2 && IsAsciiAlphaStr(w) && std::isupper(static_cast<unsigned char>(en_word_[0])) != 0) {
-      return true;  // St. / Mt.（首字母大写的短缩写）
+    if (kEnInitialismParts.count(w) > 0 && std::isupper(static_cast<unsigned char>(en_word_[0])) != 0) {
+      return true;
     }
     return kEnAbbrev.count(w) > 0 && kEnAbbrevDotted.count(w) == 0;
   }
@@ -2284,13 +2651,17 @@ void SpeculativeStreamingFrontend::ReconcileNumber(int64_t committed_count,
   num_emitted_ = std::move(new_toks);
 }
 
+bool SpeculativeStreamingFrontend::NumCanMergeDecadeS() const {
+  const std::string digits = NumDigitBody();
+  return LowerAscii(num_tail_) == "s" && !num_is_zh_ && !num_raw_.empty() &&
+         IsDigitByte(num_raw_.back()) && (digits.size() == 2 || digits.size() == 4);
+}
+
 void SpeculativeStreamingFrontend::NumFinalize(int64_t committed_count,
                                                std::vector<PhonemeUpdate>& updates,
                                                const std::string& next_letter) {
   const std::string unit = NumUnit();
-  const std::string digits = NumDigitBody();
-  if (num_tail_ == "s" && !num_is_zh_ && !num_raw_.empty() && IsDigitByte(num_raw_.back()) &&
-      (digits.size() == 2 || digits.size() == 4) && next_letter.empty()) {
+  if (NumCanMergeDecadeS() && next_letter.empty()) {
     num_raw_ += "s";  // 90s / 1990s：年代后缀在数字结束时并入
     num_tail_.clear();
   }
@@ -2331,6 +2702,11 @@ void SpeculativeStreamingFrontend::NumFeed(char32_t ch, int64_t committed_count,
     return;
   }
   if (IsNumSep(ch)) {
+    if (NumCanMergeDecadeS()) {
+      NumFinalize(committed_count, updates, "");
+      work.insert(work.begin(), ch);
+      return;
+    }
     if (!num_tail_.empty() || !NumBodyOpen()) {
       const std::string tail = num_tail_;
       num_tail_.clear();
@@ -2396,6 +2772,11 @@ void SpeculativeStreamingFrontend::NumFeed(char32_t ch, int64_t committed_count,
     else work.insert(work.begin(), ch);
     return;
   }
+  if (NumCanMergeDecadeS()) {
+    NumFinalize(committed_count, updates, "");
+    work.insert(work.begin(), ch);
+    return;
+  }
   // 其它（空格 / 标点 / 符号）
   const std::string tail = num_tail_;
   num_tail_.clear();
@@ -2410,11 +2791,15 @@ void SpeculativeStreamingFrontend::FinalizeActive(int64_t committed_count,
     zh_chars_.clear();
     zh_units_.clear();
     pending_bound_ = 2;
+    en_clause_words_ = 0;
   } else if (active_mode_ == ActiveMode::kEn) {
-    ReconcileEn(committed_count, updates, true, next_is_break,
-                next_char ? LexiconFrontend::EncodeUtf8Char(next_char) : std::string());
+    const bool promoted = ReconcileEn(committed_count, updates, true, next_is_break,
+                                      next_char ? LexiconFrontend::EncodeUtf8Char(next_char) : std::string());
+    en_clause_words_ = promoted ? 1 : (en_clause_words_ + 1);
     en_word_.clear();
     en_emitted_.clear();
+    en_dot_space_ = false;
+    en_cap_a_space_ = false;
     pending_bound_ = 2;
   } else if (active_mode_ == ActiveMode::kNumber) {
     NumFinalize(committed_count, updates, "");
@@ -2430,6 +2815,7 @@ void SpeculativeStreamingFrontend::StartEn(char32_t ch, int64_t committed_count,
   en_word_.clear();
   en_emitted_.clear();
   en_dot_space_ = false;
+  en_cap_a_space_ = false;
   en_spell_ = prev_was_number_;  // 紧跟数字的 am / pm 按字母读
 }
 
@@ -2531,20 +2917,28 @@ void SpeculativeStreamingFrontend::ProcessChar(char32_t ch, char32_t nxt, int64_
     seen_en_ = true;
     if (active_mode_ != ActiveMode::kEn) {
       StartEn(ch, committed_count, updates);
+    } else if (en_cap_a_space_) {
+      FinalizeActive(committed_count, updates, true, ch);
+      StartEn(ch, committed_count, updates);
     } else if (en_dot_space_ || (!en_word_.empty() && en_word_.back() == '.')) {
       // 已完成的缩写（mr.）或跨过空格的首字母缩写（J. K.）后跟字母：结束缩写，另起一个词
       const std::string core = RstripChar(LowerAscii(en_word_), '.');
-      if (en_dot_space_ || kEnAbbrev.count(core) > 0) {
+      const size_t dot_pos = core.rfind('.');
+      const bool is_multi_dot_initial = !en_dot_space_ && dot_pos != std::string::npos &&
+                                        (core.size() - dot_pos - 1) == 1;
+      if (en_dot_space_ || (kEnAbbrev.count(core) > 0 && !is_multi_dot_initial)) {
         FinalizeActive(committed_count, updates, en_dot_space_, ch);
         StartEn(ch, committed_count, updates);
       }
     }
     en_word_ += static_cast<char>(ch);
     prev_was_number_ = false;
-    // 只有已经看到词的结束符才发射；分块边界（nxt 为空）处词可能还没写完，不推测
+    // 只有已经看到词的结束符才发射；分块边界（nxt 为空）以及待上下文消歧的带点缩写 / 句首 "A" 不提前推测
     const bool word_cont = IsAsciiAlpha(nxt) || nxt == U'\'' || nxt == U'-' ||
                            (nxt == U'.' && EnCanTakeDot());
-    if (nxt != 0 && !word_cont) {
+    const bool defer_ctx = (!en_word_.empty() && en_word_.back() == '.') ||
+                           (en_word_ == "A" && en_first_bound_ == 4);
+    if (nxt != 0 && !word_cont && !defer_ctx) {
       ReconcileEn(committed_count, updates, false, false, "");
     }
     return;
@@ -2558,6 +2952,7 @@ void SpeculativeStreamingFrontend::ProcessChar(char32_t ch, char32_t nxt, int64_
       EmitRawAppend({{pid, 0, 0}}, updates);
     }
     pending_bound_ = 4;
+    en_clause_words_ = 0;
     prev_was_number_ = false;
     return;
   }
@@ -2565,7 +2960,11 @@ void SpeculativeStreamingFrontend::ProcessChar(char32_t ch, char32_t nxt, int64_
   // 6. Whitespace / other separators
   if (active_mode_ == ActiveMode::kEn) {
     if (ch == U' ' && en_word_.find('.') != std::string::npos) {
-      en_dot_space_ = true;  // "no. 5" / "J. K. Rowling"：等下一个非空格字符再定稿
+      en_dot_space_ = true;  // "no. 5" / "J. K. Rowling" / "St. Louis"：等下一个非空格字符再定稿
+      return;
+    }
+    if (ch == U' ' && en_word_ == "A" && en_first_bound_ == 4) {
+      en_cap_a_space_ = true;  // 句首 "A"：等下一个非空格字符区分 "A cat" 与 "A B C"
       return;
     }
     // 只用当前字符做判断（不能用 nxt），保证逐字 / 整句结果一致

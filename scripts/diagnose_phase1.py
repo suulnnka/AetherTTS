@@ -44,7 +44,7 @@ def find_checkpoint(root: Path, model_name: str, profile: str, dataset: str, exp
     cands = []
     if runs_dir.exists():
         if not model_name or model_name == "auto":
-            pref = "E3_chunk_attn_C4_L14_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
+            pref = "E3_chunk_attn_C4_L12_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
             patterns = (
                 f"{pref}_{dataset}_{profile}_a10*",
                 f"{pref}_{dataset}_{profile}_a9*",
@@ -659,6 +659,7 @@ def main():
     stats = ckpt["stats"]
     bb_type = ckpt.get("backbone_type", "chunk_attn")
     lookahead = int(ckpt.get("lookahead", 8))
+    first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
 
     model = lib.AetherAcousticModel(
         vocab_size=len(ckpt.get("vocab", lib.FRONTEND.vocab)),
@@ -671,8 +672,13 @@ def main():
         chunk_size=int(cfg.get("chunk_attn_size", 4)),
         frame_lookahead=int(cfg.get("frame_lookahead", 2)),
         dropout=float(cfg.get("dropout_acoustic", 0.0)),
+        first_lookahead=first_lookahead,
+        effective_fmax=cfg.get("effective_fmax"),
     ).to(device)
-    model.load_state_dict(ckpt["model"], strict=True)
+    sd = ckpt["model"]
+    if not any(k.startswith("align_aux_head.") for k in sd):
+        model.align_aux_head = torch.nn.Identity()
+    model.load_state_dict(sd, strict=True)
     model.eval()
     print(f"[Load] 声学权重加载成功: {ckpt_path} (arch={ckpt.get('arch_tag')}, step={ckpt.get('step')}, best_val_mel={ckpt.get('best_val_mel')}, best_val_infer={ckpt.get('best_val_infer')})")
 

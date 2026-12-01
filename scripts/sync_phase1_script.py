@@ -52,6 +52,8 @@ DRIVE_ROOT = STORAGE_ROOT
 _VOC_LA_DEFAULT = int(os.environ.get("AETHER_VOCODER_LOOKAHEAD", "4"))
 _DATASET_DEFAULT = os.environ.get("AETHER_DATASET", "bznsyp")
 _IS_EN_DEFAULT = (_DATASET_DEFAULT == "ljspeech")
+_LA_DEFAULT = int(os.environ.get("AETHER_LOOKAHEAD", "12" if _IS_EN_DEFAULT else "8"))
+_LA_FIRST_DEFAULT = int(os.environ.get("AETHER_FIRST_LOOKAHEAD", str(min(6, _LA_DEFAULT)) if _LA_DEFAULT >= 10 else str(_LA_DEFAULT)))
 CFG = {
     "seed": 42,
     "sample_rate": 24000,
@@ -59,15 +61,17 @@ CFG = {
     "hop_length": 256,
     "win_length": 1024,
     "n_mels": 100,
-    "min_audio_sec": 0.8,
+    "min_audio_sec": 0.35,
     "max_audio_sec": 12.0,
     "d_model": 256,
     "k_left": 3,
     "swa_window": int(os.environ.get("AETHER_SWA_WINDOW", "72" if _IS_EN_DEFAULT else "48")),
     "chunk_attn_size": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
     "stream_text_chunk": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
-    "text_lookahead": int(os.environ.get("AETHER_LOOKAHEAD", "14" if _IS_EN_DEFAULT else "8")),
-    "stream_mel_first_chunk": max(6, _VOC_LA_DEFAULT + 4),
+    "text_lookahead": _LA_DEFAULT,
+    "text_first_lookahead": _LA_FIRST_DEFAULT,
+    "effective_fmax": float(os.environ.get("AETHER_EFFECTIVE_FMAX", "10500.0" if _IS_EN_DEFAULT else "12000.0")),
+    "stream_mel_first_chunk": max(6, _VOC_LA_DEFAULT + 3),
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
     "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),
@@ -87,8 +91,8 @@ AetherTTS Phase 1 (a10) — 独立 Python 运行器（无需 Notebook / 无 exec
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 确定性 1:1 生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
 
-默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=14, W=72 +
-局部窗口相对 RoPE + 防坍缩单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
+默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=12, L0=6, W=72 +
+局部窗口相对 RoPE + 对称解耦防右漂单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
 同时保留 E0/E1/E2/E4 代码供归档对照（可通过 --models 显式指定）。
 
 用法：
@@ -105,7 +109,8 @@ _AP.add_argument("--profile", default="standard_phase1", choices=["quick_smoke",
 _AP.add_argument("--dataset", default="bznsyp", choices=["bznsyp", "ljspeech", "custom_bilingual"])
 _AP.add_argument("--vocoder", default="both", choices=["both", "pretrained_vocos", "causal_vocos_lite"])
 _AP.add_argument("--models", default="", help="Optional comma-separated model override (default: active E3_chunk_attn route).")
-_AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, default=None, help="文本/声学主干右前瞻音素数 L（中文 bznsyp 默认 8，英文 ljspeech 默认 14）.")
+_AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, default=None, help="文本/声学主干右前瞻音素数 L（中文 bznsyp 默认 8，英文 ljspeech 默认 12）.")
+_AP.add_argument("--first-lookahead", type=int, default=None, help="Chunk 0 渐进首块右前瞻音素数 L0（英文 L>=10 时默认 6，首字等待砍半；其余默认等于 L）.")
 _AP.add_argument("--swa-window", type=int, default=None, help="文本主干左历史 KV 窗口 W（中文 bznsyp 默认 48，英文 ljspeech 默认 72）.")
 _AP.add_argument("--chunk-size", type=int, default=None, help="分块提交音素数 C（默认 4）.")
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
@@ -137,6 +142,8 @@ if _ARGS.models:
     _os.environ["AETHER_MODELS"] = _ARGS.models
 if _ARGS.lookahead is not None:
     _os.environ["AETHER_LOOKAHEAD"] = str(_ARGS.lookahead)
+if _ARGS.first_lookahead is not None:
+    _os.environ["AETHER_FIRST_LOOKAHEAD"] = str(_ARGS.first_lookahead)
 if _ARGS.swa_window is not None:
     _os.environ["AETHER_SWA_WINDOW"] = str(_ARGS.swa_window)
 if _ARGS.chunk_size is not None:
@@ -233,6 +240,8 @@ def _run_step_profile():
         n_mels=CFG["n_mels"], k_left=CFG["k_left"], lookahead=la,
         swa_window=CFG["swa_window"], chunk_size=CFG["chunk_attn_size"],
         frame_lookahead=CFG["frame_lookahead"],
+        first_lookahead=(CFG.get("text_first_lookahead", la) if bb_type == "chunk_attn" else None),
+        effective_fmax=CFG.get("effective_fmax"),
     ).to(DEVICE).train()
     opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"])
     pids_all, lids_all, bids_all, tl_all, mels_all, f0_all, e_all, uv_all, ml_all = next(iter(train_loader))

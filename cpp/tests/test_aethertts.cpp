@@ -144,7 +144,7 @@ void TestFrontendRules(const ModelMeta& meta, const LexiconFrontend& fe) {
 
 void TestEnglishStreamingParity(const ModelMeta& meta,
                                 const LexiconFrontend& fe) {
-  std::cout << "[Test 2b] English (C=4, L=14, W=72) char-by-char streaming parity...\n";
+  std::cout << "[Test 2b] English (C=4, L=12, W=72) char-by-char streaming parity...\n";
   const std::vector<std::string> en_cases = {
       "Internationalization and pronunciation of heterogeneous systems require careful acoustic streaming.",
       "2026 is a great year for 50% efficiency gains in Wi-Fi.",
@@ -172,7 +172,7 @@ void TestEnglishStreamingParity(const ModelMeta& meta,
     SpeculativeStreamingFrontend sfe(fe, "en");
     std::vector<PhonemeToken> committed;
     std::vector<PhonemeToken> pending;
-    const int32_t C = 4, L = 14;
+    const int32_t C = 4, L = 12;
     auto apply_updates = [&](const std::vector<PhonemeUpdate>& ups, bool is_final) {
       for (const auto& u : ups) {
         if (!u.is_patch) {
@@ -354,6 +354,13 @@ void TestNumberNormalization(const ModelMeta& meta, const LexiconFrontend& fe) {
     eq("3/4", false, "three quarters");
     eq("-5°c", false, "minus five degrees celsius");
     eq("$9.99", false, "nine dollars ninety nine cents");
+    eq("$1.00", false, "one dollar");
+    eq("$0.50", false, "fifty cents");
+    eq("1000", false, "one thousand");
+    eq("2500", false, "twenty five hundred");
+    eq("3/32", false, "three thirty seconds");
+    eq("12/01/2026", false, "december first twenty twenty six");
+    eq("555-1234", false, "five five five , one two three four");
     eq("13800138000", false, "one three eight zero zero one three eight zero zero zero");
     eq("1080", false, "ten eighty");  // 1000–2999 的 4 位数按年份式读法
   }
@@ -375,6 +382,10 @@ void TestStreamingParitySentences(const ModelMeta& meta, const LexiconFrontend& 
             "J. K. Rowling wrote books. Robert B. Smith, Ph.D. St. Louis, Jan. 3rd.",
             "x86, h264, mp3, b2b, iOS 18, iPhone15, Windows11, SQL and NoSQL.",
             "Watch 1080p video on a 4K TV with an OLED display at 72°F.",
+            "A cat sat on the mat. It is OK. Next, PyTorch ONNX HTTPS LTE vocoder tokens.",
+            "Main St. meets St. Louis; U.S.A. to U.K. via CPUs, GPUs, APIs, LLMs and PDFs.",
+            "Call 555-1234 at 9am for $1.00 or $0.50 in the 80s, 1990s and 2500.",
+            "THIS IS A TEST OF ALL CAPS WITH QUANTIZED UNINITIALIZED EMBEDDINGS.",
         }
       : std::vector<std::string>{
             "现在是北京时间2026年12月1日上午9:30，气温-5℃，湿度50%。",

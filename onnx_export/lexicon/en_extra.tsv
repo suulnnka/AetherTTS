@@ -17,26 +17,26 @@ docker	D AA1 K ER0
 kubernetes	K UW2 B ER0 N EH1 T IY0 Z
 typescript	T AY1 P S K R IH0 P T
 javascript	JH AE1 V AH0 S K R IH0 P T
-pytorch	P IY1 T AO2 R CH
+pytorch	P AY1 T AO2 R CH
 tensorflow	T EH1 N S ER0 F L OW2
-onnx	AA1 N EH1 K S
+onnx	AA1 N IH0 K S
 cuda	K UW1 D AH0
-tensorrt	T EH1 N S ER0 T IY1 AA1 R T IY1
+tensorrt	T EH1 N S ER0 AA1 R T IY1
 macos	M AE2 K OW2 EH1 S
 oled	OW2 L EH1 D
 lcd	EH1 L S IY1 D IY1
 hdmi	EY1 CH D IY1 EH1 M AY1
-lte	EH1 L T IY1
+lte	EH1 L T IY1 IY1
 tpu	T IY1 P IY1 Y UW1
 npu	EH1 N P IY1 Y UW1
 ssd	EH1 S EH1 S D IY1
 hdd	EY1 CH D IY1 D IY1
 iot	AY1 OW0 T IY1
-https	EY2 CH T T IY2 P IY1 EH1 S
+https	EY2 CH T IY2 T IY2 P IY1 EH1 S
 ssh	EH1 S EH1 S EY1 CH
 smtp	EH1 S EH1 M T IY1 P IY1
 url	Y UW1 AA1 R EH1 L
-uri	Y UW1 AA1 R IY1
+uri	Y UW1 AA1 R AY1
 mysql	M AY1 EH1 S K Y UW2 EH1 L
 postgresql	P AO1 S T G R EH1 S K Y UW2 EH1 L
 aws	EY1 D AH0 B AH0 L Y UW0 EH1 S
@@ -60,7 +60,7 @@ jupyter	JH UW1 P IH0 T ER0
 colab	K OW2 L AE2 B
 resnet	R EH1 Z N EH1 T
 diffusion	D IH0 F Y UW1 ZH AH0 N
-token	OW1 K AH0 N
+token	T OW1 K AH0 N
 tokenizer	T OW1 K AH0 N AY1 Z ER0
 embedding	EH1 M B EH1 D IH0 NG
 lstm	EH1 L EH1 S T IY1 EH1 M
@@ -69,11 +69,20 @@ unet	Y UW1 N EH1 T
 sota	S OW1 T AH0
 prof	P R AH0 F EH1 S ER0
 dept	D IH0 P AA1 R T M AH0 N T
-rd	R AO1 D
-shan't	CH AE1 N T
+rd	R OW1 D
+shan't	SH AE1 N T
 twelfths	T W EH1 L F TH S
 twentieths	T W EH1 N T IY0 AH0 TH S
 thermostat	TH ER1 M AH0 S T AE2 T
 smartwatch	S M AA1 R T W AA1 CH
 smartphone	S M AA1 R T F OW2 N
 websocket	W EH1 B S AA1 K EH1 T
+vocoder	V OW1 K OW2 D ER0
+spectrogram	S P EH1 K T R AH0 G R AE2 M
+json	JH EY1 S AH0 N
+yaml	Y AE1 M AH0 L
+toml	T AA1 M AH0 L
+async	EY1 S IH0 NG K
+emoji	IH0 M OW1 JH IY0
+posix	P AA1 Z IH0 K S
+vlog	V L AO1 G

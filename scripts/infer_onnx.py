@@ -128,6 +128,7 @@ class AetherONNXOfflineEngine:
         self.onnx_dir = Path(onnx_dir).expanduser().resolve()
         self.meta = json.loads((self.onnx_dir / "onnx_meta.json").read_text(encoding="utf-8"))
         self.sample_rate = int(self.meta["sample_rate"])
+        self.default_speed = float(self.meta.get("default_speed", 1.0))
         self.frontend = _load_frontend(
             self.onnx_dir,
             self.meta.get("vocab"),
@@ -174,7 +175,7 @@ class AetherONNXOfflineEngine:
 
     def synthesize(self, text: str, speed: float = 1.0):
         pids, lids, bids = self.frontend.text_to_ids(text)
-        return self.synthesize_ids(pids, lids, bids, speed=speed)
+        return self.synthesize_ids(pids, lids, bids, speed=float(speed) * self.default_speed)
 
 
 # ==============================================================================
@@ -245,16 +246,19 @@ class AetherONNXStreamingSession:
         就地覆写 p_buf 中对应区段；若 from_global_idx < committed_phonemes，则严格冻结已生成语音的前缀。
     """
 
-    def __init__(self, engine: "AetherONNXStreamingEngine", speed: float = 1.0):
+    def __init__(self, engine: "AetherONNXStreamingEngine", speed: float = 1.0, apply_default_speed: bool = True):
         self.engine = engine
+        self.apply_default_speed = bool(apply_default_speed)
         self.speed = float(speed)
         self.reset(speed)
 
     def reset(self, speed: float = 1.0):
-        self.speed = float(speed)
+        base_speed = float(speed)
+        self.speed = base_speed * self.engine.default_speed if self.apply_default_speed else base_speed
         ac = self.engine.ac_cfg
         self._C = int(ac["chunk_size"])
         self._L = int(ac["lookahead"])
+        self._L_first = max(1, min(int(ac.get("first_lookahead", self._L)), self._L))
         self._D = int(ac["d_model"])
         self._fp_kl = int(ac["frame_pre_k_left"])
         self._fp_la = int(ac["frame_pre_lookahead"])
@@ -350,10 +354,14 @@ class AetherONNXStreamingSession:
 
     def _advance(self, is_final: bool = False):
         eng = self.engine
-        C, L = self._C, self._L
-        while len(self.p_buf) >= C + L:
+        C, L, L0 = self._C, self._L, self._L_first
+        while True:
+            cur_la = L0 if self.committed_phonemes == 0 else L
+            if len(self.p_buf) < C + cur_la:
+                break
+            win_end = C + cur_la
             hf, self.text_st = eng._run_text_step(
-                self.p_buf[: C + L], self.l_buf[: C + L], self.b_buf[: C + L], C, self.speed, self.text_st
+                self.p_buf[:win_end], self.l_buf[:win_end], self.b_buf[:win_end], C, self.speed, self.text_st
             )
             self.p_buf, self.l_buf, self.b_buf = self.p_buf[C:], self.l_buf[C:], self.b_buf[C:]
             self.committed_phonemes += C
@@ -363,8 +371,9 @@ class AetherONNXStreamingSession:
         if is_final:
             new_h_frames = []
             while len(self.p_buf) > 0:
+                cur_la = L0 if self.committed_phonemes == 0 else L
                 c_len = min(C, len(self.p_buf))
-                win_end = min(len(self.p_buf), c_len + L)
+                win_end = min(len(self.p_buf), c_len + cur_la)
                 hf, self.text_st = eng._run_text_step(
                     self.p_buf[:win_end], self.l_buf[:win_end], self.b_buf[:win_end], c_len, self.speed, self.text_st
                 )
@@ -460,6 +469,7 @@ class AetherONNXStreamingEngine:
         self.onnx_dir = Path(onnx_dir).expanduser().resolve()
         self.meta = json.loads((self.onnx_dir / "onnx_meta.json").read_text(encoding="utf-8"))
         self.sample_rate = int(self.meta["sample_rate"])
+        self.default_speed = float(self.meta.get("default_speed", 1.0))
         self.n_fft = int(self.meta["n_fft"])
         self.hop_length = int(self.meta["hop_length"])
         self.n_mels = int(self.meta["n_mels"])
@@ -485,8 +495,8 @@ class AetherONNXStreamingEngine:
             else None
         )
 
-    def create_session(self, speed: float = 1.0) -> AetherONNXStreamingSession:
-        return AetherONNXStreamingSession(self, speed=speed)
+    def create_session(self, speed: float = 1.0, apply_default_speed: bool = True) -> AetherONNXStreamingSession:
+        return AetherONNXStreamingSession(self, speed=speed, apply_default_speed=apply_default_speed)
 
     def _init_states(self):
         ac = self.ac_cfg
@@ -553,9 +563,16 @@ class AetherONNXStreamingEngine:
             new_st[name[4:] if name.startswith("new_") else name] = val
         return time_frames, new_st
 
-    def stream_synthesize_ids(self, phoneme_ids: list, lang_ids: list, boundary_ids: list, speed: float = 1.0):
+    def stream_synthesize_ids(
+        self,
+        phoneme_ids: list,
+        lang_ids: list,
+        boundary_ids: list,
+        speed: float = 1.0,
+        apply_default_speed: bool = False,
+    ):
         """流式生成器：逐块产出生效音频分片 (wav_chunk, mel_chunk, is_final)。"""
-        sess = self.create_session(speed=speed)
+        sess = self.create_session(speed=speed, apply_default_speed=apply_default_speed)
         C = self.ac_cfg["chunk_size"]
         T = len(phoneme_ids)
         for pos in range(0, T, C):
@@ -566,11 +583,20 @@ class AetherONNXStreamingEngine:
             )
         yield from sess.finish()
 
-    def synthesize_ids(self, phoneme_ids: list, lang_ids: list, boundary_ids: list, speed: float = 1.0):
+    def synthesize_ids(
+        self,
+        phoneme_ids: list,
+        lang_ids: list,
+        boundary_ids: list,
+        speed: float = 1.0,
+        apply_default_speed: bool = False,
+    ):
         t0 = time.perf_counter()
         ttfa_ms = None
         wav_chunks, mel_chunks = [], []
-        for wc, mc, _ in self.stream_synthesize_ids(phoneme_ids, lang_ids, boundary_ids, speed=speed):
+        for wc, mc, _ in self.stream_synthesize_ids(
+            phoneme_ids, lang_ids, boundary_ids, speed=speed, apply_default_speed=apply_default_speed
+        ):
             if mc.shape[-1] > 0:
                 mel_chunks.append(mc)
             if wc.size > 0:
@@ -598,7 +624,7 @@ class AetherONNXStreamingEngine:
             ttfa_ms = None
             first_audio_char = -1
             wav_chunks, mel_chunks = [], []
-            sess = self.create_session(speed=speed)
+            sess = self.create_session(speed=speed, apply_default_speed=True)
             for i in range(0, len(text), stream_chars):
                 piece = text[i : i + stream_chars]
                 for wc, mc, _ in sess.push_text(piece):
@@ -636,7 +662,7 @@ class AetherONNXStreamingEngine:
             return wav, mel, stats
 
         pids, lids, bids = self.frontend.text_to_ids(text)
-        return self.synthesize_ids(pids, lids, bids, speed=speed)
+        return self.synthesize_ids(pids, lids, bids, speed=speed, apply_default_speed=True)
 
 
 def main():

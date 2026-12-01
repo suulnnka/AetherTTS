@@ -122,7 +122,7 @@ def find_acoustic_ckpt(
     cands = []
     if runs_dir.exists():
         if not model_name or model_name == "auto":
-            pref = "E3_chunk_attn_C4_L14_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
+            pref = "E3_chunk_attn_C4_L12_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
             patterns = (
                 f"{pref}_{dataset}_{profile}_a10*",
                 f"{pref}_{dataset}_{profile}_a9*",
@@ -201,6 +201,7 @@ def load_acoustic_model(ckpt_path: Path):
     vocab = ckpt.get("vocab", lib.FRONTEND.vocab)
     bb_type = ckpt.get("backbone_type", "chunk_attn")
     lookahead = int(ckpt.get("lookahead", 8))
+    first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
 
     model = lib.AetherAcousticModel(
         vocab_size=len(vocab),
@@ -213,6 +214,8 @@ def load_acoustic_model(ckpt_path: Path):
         chunk_size=int(cfg.get("chunk_attn_size", 4)),
         frame_lookahead=int(cfg.get("frame_lookahead", 2)),
         dropout=float(cfg.get("dropout_acoustic", 0.0)),
+        first_lookahead=first_lookahead,
+        effective_fmax=cfg.get("effective_fmax"),
     )
     state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     is_inference_only = (
@@ -223,8 +226,10 @@ def load_acoustic_model(ckpt_path: Path):
         model = model.export_inference_copy()
         model.load_state_dict(state_dict, strict=True)
     else:
+        if not any(k.startswith("align_aux_head.") for k in state_dict):
+            model.align_aux_head = nn.Identity()
         model.load_state_dict(state_dict, strict=True)
-        # 剥离仅训练期使用的 aligner 与中层深监督头
+        # 剥离仅训练期使用的 aligner / align_aux_head 与中层深监督头
         model = model.export_inference_copy()
     model = model.float().eval()
     return model, cfg, stats, list(vocab), ckpt
@@ -431,6 +436,7 @@ class ChunkBackboneOfflineONNX(nn.Module):
         self.backbone = backbone
         self.chunk_size = backbone.chunk_size
         self.lookahead = backbone.lookahead
+        self.first_lookahead = getattr(backbone, "first_lookahead", backbone.lookahead)
         self.window_size = backbone.layers[0].window_size
         self.d_model = backbone.d_model
         M = self.chunk_size + self.lookahead
@@ -461,6 +467,10 @@ class ChunkBackboneOfflineONNX(nn.Module):
         idx_win = (starts + self.win_offs).reshape(-1)                                # [N * M]
         x_win = x_pad.index_select(1, idx_win).reshape(B, N, M, D)
         win_mask = (idx_win < T).reshape(1, N, M)
+        if self.first_lookahead < L:
+            is_c0 = (torch.arange(N, device=x.device, dtype=torch.long) == 0).view(1, N, 1)
+            beyond_l0 = (self.win_offs >= (C + self.first_lookahead)).view(1, 1, M)
+            win_mask = win_mask & ~(is_c0 & beyond_l0)
 
         if W > 0:
             past_pos = starts - W + self.past_offs                                    # [N, W]
@@ -547,7 +557,7 @@ class AcousticOfflineWrapper(nn.Module):
         x_emb = self.model.embed_text(phoneme_ids, lang_ids, text_mask=None, boundary_ids=boundary_ids)
         h_txt = self.chunk_bb(x_emb) if self.use_chunk_onnx else self.model.backbone(x_emb)
         log_dur = self.model.dur_predictor(h_txt)
-        dur = torch.clamp(torch.round((torch.exp(log_dur) - 1.0) / speed), min=1.0, max=60.0).to(torch.long)
+        dur = self.model.clamp_durations(log_dur, speed=speed, phoneme_ids=phoneme_ids)
         h_frame = self.expander(h_txt, dur)
         mel_norm, _, _, _ = self.model.decode_from_frames(h_frame)
         mel = mel_norm * self.mel_std + self.mel_mean
@@ -807,7 +817,7 @@ class TextStepWrapper(nn.Module):
             hd = hd + F.silu(pw(ln(y_d)))
             new_ds.append(buf_d[:, :, -dw.pad_left :])
         log_dur = self.model.dur_predictor.proj(hd).squeeze(-1)
-        durations = torch.clamp(torch.round((torch.exp(log_dur) - 1.0) / speed), min=1.0, max=60.0).to(torch.long)
+        durations = self.model.clamp_durations(log_dur, speed=speed, phoneme_ids=phoneme_ids[:, :c_scalar])
         h_frame = self.expander(h_commit, durations)
         return (h_frame, durations, new_past_len, *new_ks, *new_vs, *new_cs, *new_ds)
 
@@ -1277,8 +1287,9 @@ def main():
     ap.add_argument("--profile", default="standard_phase1", help="训练档位名称（如 full_quality / standard_phase1）")
     ap.add_argument("--dataset", default="bznsyp", help="数据集标识 (bznsyp / ljspeech / custom_bilingual)")
     ap.add_argument("--language", default="auto", choices=["auto", "zh", "en", "bilingual"], help="目标导出语种（auto 根据 dataset 自动推断：bznsyp->zh, ljspeech->en）")
-    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L14_W72）")
-    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=14）")
+    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L12_W72）")
+    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=12）")
+    ap.add_argument("--first-lookahead", type=int, default=None, help="覆写 Chunk 0 渐进首块前瞻 L0（仅用于 --dummy；英文 L>=10 默认 6，其余默认等于 L）")
     ap.add_argument("--swa-window", type=int, default=None, help="覆写声学左窗口 W（仅用于 --dummy；默认随语种/数据集 zh=48 / en=72）")
     ap.add_argument("--acoustic-ckpt", default="", help="手动指定声学模型 checkpoint 路径 (best.pt / acoustic_qad_w8a32.pt)")
     ap.add_argument("--vocoder-ckpt", default="", help="手动指定声码器 checkpoint 路径 (final.pt / vocoder_qad_w8a32.pt)")
@@ -1331,11 +1342,13 @@ def main():
 
     if args.dummy:
         eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
-        dummy_la = int(args.lookahead) if args.lookahead is not None else (14 if eff_lang == "en" else 8)
+        dummy_la = int(args.lookahead) if args.lookahead is not None else (12 if eff_lang == "en" else 8)
+        dummy_la0 = int(args.first_lookahead) if args.first_lookahead is not None else (min(6, dummy_la) if dummy_la >= 10 else dummy_la)
         dummy_w = int(args.swa_window) if args.swa_window is not None else (72 if eff_lang == "en" else 48)
         cfg["text_lookahead"] = dummy_la
+        cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        print(f"[Load] --dummy 模式：初始化随机权重 AetherTTS a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
+        print(f"[Load] --dummy 模式：初始化随机权重 AetherTTS a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
         if not args.no_acoustic:
             acoustic_model = lib.AetherAcousticModel(
                 vocab_size=len(vocab),
@@ -1348,6 +1361,7 @@ def main():
                 chunk_size=cfg["chunk_attn_size"],
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
+                first_lookahead=dummy_la0,
             ).export_inference_copy().float().eval()
         if not args.no_vocoder:
             vocoder_model = lib.CausalVocosLite(
@@ -1377,7 +1391,7 @@ def main():
             q_tag = " [W8A32-QAD]" if ac_is_qad else ""
             print(
                 f"[Load] 声学权重{q_tag}: {ac_path} | backbone={acoustic_model.backbone_type} "
-                f"(L={acoustic_model.lookahead}, W={acoustic_model.backbone.layers[0].window_size if hasattr(acoustic_model.backbone, 'layers') else '?'}) "
+                f"(L={acoustic_model.lookahead}, L0={acoustic_model.first_lookahead}, W={acoustic_model.backbone.layers[0].window_size if hasattr(acoustic_model.backbone, 'layers') else '?'}) "
                 f"| params={lib.count_params_m(acoustic_model):.2f}M | step={ckpt.get('step')}"
             )
         if not args.no_vocoder:
@@ -1431,6 +1445,7 @@ def main():
         "format_version": "aethertts_onnx_v1",
         "language": eff_lang,
         "dataset": str(cfg.get("dataset_source", args.dataset)),
+        "default_speed": 0.88 if eff_lang == "en" else 1.0,
         "sample_rate": int(cfg.get("sample_rate", 24000)),
         "n_fft": int(vocoder_model.n_fft if vocoder_model is not None else cfg.get("n_fft", 1024)),
         "hop_length": int(vocoder_model.hop_length if vocoder_model is not None else cfg.get("hop_length", 256)),
@@ -1583,6 +1598,7 @@ def main():
                 "d_model": D,
                 "chunk_size": bb.chunk_size,
                 "lookahead": bb.lookahead,
+                "first_lookahead": bb.first_lookahead,
                 "n_layers": nL,
                 "n_heads": H,
                 "head_dim": dh,
@@ -1639,7 +1655,7 @@ def main():
                 "harm_conv1_pad": hc1_pad,
                 "harm_conv2_pad": hc2_pad,
                 "block_pads": blk_pads,
-                "stream_mel_first_chunk": max(6, v_la + 4),
+                "stream_mel_first_chunk": max(6, v_la + 3),
                 "stream_mel_chunk": int(cfg.get("stream_mel_chunk", 16)),
             }
 

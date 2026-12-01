@@ -234,6 +234,10 @@ ModelMeta LoadModelMeta(const std::string& meta_json_path) {
       !root.at("language").str.empty()) {
     m.language = root.at("language").str;
   }
+  if (root.has("default_speed") && root.at("default_speed").type == JsonVal::kNum) {
+    float ds = root.at("default_speed").as_f32();
+    if (ds > 0.0f) m.default_speed = ds;
+  }
   m.sample_rate = root.at("sample_rate").as_i32();
   m.n_fft = root.at("n_fft").as_i32();
   m.hop_length = root.at("hop_length").as_i32();
@@ -252,6 +256,13 @@ ModelMeta LoadModelMeta(const std::string& meta_json_path) {
   m.acoustic.d_model = ac.at("d_model").as_i32();
   m.acoustic.chunk_size = ac.at("chunk_size").as_i32();
   m.acoustic.lookahead = ac.at("lookahead").as_i32();
+  m.acoustic.first_lookahead = m.acoustic.lookahead;
+  if (ac.has("first_lookahead") && ac.at("first_lookahead").type == JsonVal::kNum) {
+    int32_t fla = ac.at("first_lookahead").as_i32();
+    if (fla >= 1 && fla <= m.acoustic.lookahead) {
+      m.acoustic.first_lookahead = fla;
+    }
+  }
   m.acoustic.n_layers = ac.at("n_layers").as_i32();
   m.acoustic.n_heads = ac.at("n_heads").as_i32();
   m.acoustic.head_dim = ac.at("head_dim").as_i32();

@@ -23,7 +23,7 @@
 | **音质与音色** | **单音色特化**（对标 Siri / 小爱同学）：零幻觉、零吞字、准确多音字与韵律、24 kHz |
 | **语种能力** | 中文 + 英文 + 偶尔中英混读（Code-Switching） |
 | **生成范式** | **单步直出 + 连续相位啁啾谐波源-滤波器**：显式 Duration + 多尺度空洞 `F0/UV`/Energy 预测 + 6 层空洞帧解码器 + 48 阶因果线性啁啾谐波源 `CausalVocosLite`；推理端到端 `~11.50M`（声学 `5.15M` + 声码器 `6.35M`），Aligner / 深监督头 / 训练期 2D Mel 判别器全部剥离 |
-| **流式能力** | **流式输入（对接 LLM）+ 流式输出**：前端消歧滑窗与声学右前瞻共享 `L=8` 音素预算（英文 `L=14`）；未旋转 K 局部相对 RoPE 支持数小时不重置状态；首包 `8` 帧（85 ms）在首个文本块内出声，稳态切回 `16` 帧 |
+| **流式能力** | **流式输入（对接 LLM）+ 流式输出**：前端消歧滑窗与声学右前瞻共享 `L=8` 音素预算（英文默认 `L=12`，Chunk 0 渐进首块前瞻 `L0=6`）；未旋转 K 局部相对 RoPE 支持数小时不重置状态；首包 `7` 帧（75 ms）在首个文本块内出声，稳态切回 `16` 帧 |
 | **延迟与速度** | 目标纯 CPU `RTF < 0.10`、`TTFA < 150 ms`（桌面 2 线程 INT8 实测 `TTFA ≈ 28 ms`、`RTF ≈ 0.149`） |
 | **数据与训练控时** | **严格控量（12–25 小时黄金单音色语料）**：商用友好优先 + Apache 2.0 大模型离线蒸馏造数，单卡数小时内收敛 |
 
@@ -41,7 +41,7 @@ python scripts/aethertts_phase1.py --selftest --skip-pip
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 python scripts/quantize_qad.py --root ./aethertts_exp --dataset bznsyp --profile full_quality --out-dir ./onnx_export
 
-# 2) 英文单语模型（ljspeech 自动启用 C=4, L=14, W=72）-> QAD & 导出 ./onnx_export_en
+# 2) 英文单语模型（ljspeech 自动启用 C=4, L=12, L0=6, W=72）-> QAD & 导出 ./onnx_export_en
 python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --batch-size 64 --root ./aethertts_exp --skip-pip
 python scripts/quantize_qad.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
 

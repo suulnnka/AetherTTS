@@ -385,7 +385,9 @@ AetherStream::AetherStream(const AetherEngine& engine, float speed)
 AetherStream::~AetherStream() = default;
 
 void AetherStream::Reset(float speed) {
-  speed_ = speed > 0.0f ? speed : 1.0f;
+  float base_speed = speed > 0.0f ? speed : 1.0f;
+  float def_speed = engine_.meta().default_speed > 0.0f ? engine_.meta().default_speed : 1.0f;
+  speed_ = base_speed * def_speed;
   streaming_fe_.Reset();
 
   auto& st = *state_;
@@ -879,18 +881,24 @@ void AetherStream::AdvancePipeline(bool is_final,
     }
   };
 
-  // Stage 1: Commit chunks whenever uncommitted buffer has >= C + L phonemes,
-  // immediately draining frame_step + vocoder_step per C=4 chunk for minimal TTFA
-  // and chunk-size-invariant INT8 numerical parity.
-  while (!st.cancelled && static_cast<int32_t>(st.p_buf.size()) >= C + L) {
-    run_text_step(C + L, C);
+  // Stage 1: Commit chunks whenever uncommitted buffer has >= C + cur_la phonemes
+  // (Chunk 0 uses progressive first_lookahead L0 <= L for ~2x faster English TTFA,
+  // steady chunks use full L), immediately draining frame_step + vocoder_step.
+  const int32_t L0 = (ac.first_lookahead >= 1 && ac.first_lookahead <= L)
+                         ? ac.first_lookahead
+                         : L;
+  while (!st.cancelled) {
+    const int32_t cur_la = (st.committed_phonemes == 0) ? L0 : L;
+    if (static_cast<int32_t>(st.p_buf.size()) < C + cur_la) break;
+    run_text_step(C + cur_la, C);
     drain_frame_and_vocoder(false);
   }
   if (is_final && !st.cancelled) {
     while (!st.p_buf.empty()) {
+      const int32_t cur_la = (st.committed_phonemes == 0) ? L0 : L;
       int32_t rem = static_cast<int32_t>(st.p_buf.size());
       int32_t c_len = std::min(C, rem);
-      int32_t win_end = std::min(rem, c_len + L);
+      int32_t win_end = std::min(rem, c_len + cur_la);
       run_text_step(win_end, c_len);
     }
     if (fp_la > 0) {

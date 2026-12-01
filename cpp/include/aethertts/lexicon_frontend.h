@@ -127,7 +127,12 @@ class LexiconFrontend {
   // English helpers (mirror scripts/lexicon_frontend.py)
   void EnPush(std::vector<std::string>& phs, const std::string& arpabets) const;
   void EnLettersPhonemes(const std::string& s, std::vector<std::string>& phs) const;
+  void EnAppendS(std::vector<std::string>& phs, bool stressed_hiz = false) const;
+  void EnAppendEd(std::vector<std::string>& phs) const;
   bool EnLookup(const std::string& w, std::vector<std::string>& phs) const;
+  bool EnSuffixPhonemes(const std::string& w, std::vector<std::string>& out) const;
+  bool EnMorphPhonemes(const std::string& w, std::vector<std::string>& out) const;
+  bool EnLtsPhonemes(const std::string& w, std::vector<std::string>& out) const;
   void EnPart(const std::string& part, std::vector<std::string>& phs) const;
   bool EnCompoundSplit(const std::string& w, std::vector<std::string>& out) const;
   void EnDottedPhonemes(const std::string& raw, std::vector<std::string>& phs) const;
@@ -194,7 +199,7 @@ class SpeculativeStreamingFrontend {
 
   void EnsureBos(std::vector<PhonemeUpdate>& updates);
   void ReconcileZh(int64_t committed_count, std::vector<PhonemeUpdate>& updates);
-  void ReconcileEn(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
+  bool ReconcileEn(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
                    bool final, bool next_is_break, const std::string& next_char);
   void ReconcileNumber(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
                        bool final, const std::string& next_letter,
@@ -214,6 +219,7 @@ class SpeculativeStreamingFrontend {
                std::vector<char32_t>& work);
   void NumFinalize(int64_t committed_count, std::vector<PhonemeUpdate>& updates,
                    const std::string& next_letter);
+  bool NumCanMergeDecadeS() const;
   std::string NumUnit() const;
   std::string NumDigitBody() const;
   bool NumBodyOpen() const;
@@ -246,8 +252,10 @@ class SpeculativeStreamingFrontend {
   std::string en_word_;  // ASCII letters / ' / - / .（缩写）
   int64_t en_ph_start_ = 0;
   std::vector<PhonemeToken> en_emitted_;
-  bool en_spell_ = false;      // 紧跟数字的 am / pm 按字母读
-  bool en_dot_space_ = false;  // 带句点的缩写之后已经跨过空格
+  bool en_spell_ = false;        // 紧跟数字的 am / pm 按字母读
+  bool en_dot_space_ = false;    // 带句点的缩写之后已经跨过空格
+  bool en_cap_a_space_ = false;  // 句首 "A" 之后已经跨过空格
+  int32_t en_clause_words_ = 0;  // 当前英文子句词计数（流式 boundary_id=3）
 
   // Active number state (emitted once finalized; zh unit suffix folded in)
   int64_t num_first_bound_ = 4;

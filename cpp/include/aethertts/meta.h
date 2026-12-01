@@ -11,6 +11,7 @@ struct AcousticStreamConfig {
   int32_t d_model = 256;
   int32_t chunk_size = 4;
   int32_t lookahead = 8;
+  int32_t first_lookahead = 8;
   int32_t n_layers = 5;
   int32_t n_heads = 4;
   int32_t head_dim = 64;
@@ -31,7 +32,7 @@ struct VocoderStreamConfig {
   int32_t harm_conv1_pad = 4;
   int32_t harm_conv2_pad = 8;
   std::vector<int32_t> block_pads;
-  int32_t stream_mel_first_chunk = 8;
+  int32_t stream_mel_first_chunk = 7;
   int32_t stream_mel_chunk = 16;
 };
 
@@ -45,6 +46,7 @@ struct QuantizationMeta {
 
 struct ModelMeta {
   std::string language = "bilingual";
+  float default_speed = 1.0f;
   int32_t sample_rate = 24000;
   int32_t n_fft = 1024;
   int32_t hop_length = 256;

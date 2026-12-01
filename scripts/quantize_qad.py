@@ -914,11 +914,13 @@ def main():
 
     if args.dummy:
         eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
-        dummy_la = int(args.lookahead) if args.lookahead is not None else (14 if eff_lang == "en" else 8)
+        dummy_la = int(args.lookahead) if args.lookahead is not None else (12 if eff_lang == "en" else 8)
+        dummy_la0 = min(6, dummy_la) if dummy_la >= 10 else dummy_la
         dummy_w = int(args.swa_window) if args.swa_window is not None else (72 if eff_lang == "en" else 48)
         cfg["text_lookahead"] = dummy_la
+        cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        print(f"[Load] --dummy 模式：初始化随机权重 a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
+        print(f"[Load] --dummy 模式：初始化随机权重 a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
         stats = {
             "mel_mean": [-4.5] * cfg["n_mels"],
             "mel_std": [2.2] * cfg["n_mels"],
@@ -935,6 +937,7 @@ def main():
                 chunk_size=cfg["chunk_attn_size"],
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
+                first_lookahead=dummy_la0,
             ).export_inference_copy().float().eval()
         if args.stage in ("vocoder", "both"):
             teacher_voc = lib.CausalVocosLite(
