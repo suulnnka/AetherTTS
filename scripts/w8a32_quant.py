@@ -21,7 +21,7 @@ AetherTTS W8A32（Weight-Only 对称逐输出通道 INT8 + FP32 算术）统一�
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 

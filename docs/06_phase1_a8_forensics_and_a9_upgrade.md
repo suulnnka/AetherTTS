@@ -82,17 +82,10 @@
 
 ---
 
-## 4. `a9` 推荐运行命令（RTX 4090 / Colab）
+## 4. 运行命令
+
+同步校验、门禁自检与 `full_quality` 训练命令见根目录 [README](../README.md#快速开始)；8 链路逐级隔离诊断：
 
 ```bash
-# 1. 拉取 main 并先跑一遍 10 秒门禁自检
-git pull origin main
-python scripts/sync_phase1_script.py --check
-python scripts/aethertts_phase1.py --selftest --skip-pip
-
-# 2. 启动 full_quality 档全链路训练与评测（自动复用 v4 特征缓存，产物隔离在 *_a9_fL2 / *_a9_L4 目录）
-python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
-
-# 3. 跑 8 链路逐级隔离诊断（含 Mod_93Hz / Energy_Holes / best_step 审计）
 python scripts/diagnose_phase1.py --root ./aethertts_exp --profile full_quality --num-utts 5
 ```
