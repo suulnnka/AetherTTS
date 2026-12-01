@@ -78,6 +78,20 @@ AETHERTTS_API int32_t AetherTtsGetLookahead(const AetherTtsEngine* engine);
 /* Active quantization scheme: "w8a32_qad", "w8a32", "int8", or "fp32". */
 AETHERTTS_API const char* AetherTtsGetQuantizationScheme(
     const AetherTtsEngine* engine);
+/* Model language from onnx_meta.json: "zh", "en", or "bilingual". */
+AETHERTTS_API const char* AetherTtsGetLanguage(const AetherTtsEngine* engine);
+
+/* Text -> phoneme ids with the engine's built-in frontend (no model run).
+   Returns the total token count (including <bos>/<eos>). If max_count >= total
+   and the buffers are non-NULL, fills phoneme_ids / lang_ids / boundary_ids
+   (each max_count entries). Useful for debugging and Python<->C++ parity tests. */
+AETHERTTS_API int32_t AetherTtsTextToPhonemes(
+    const AetherTtsEngine* engine,
+    const char* utf8_text,
+    int32_t max_count,
+    int64_t* phoneme_ids,
+    int64_t* lang_ids,
+    int64_t* boundary_ids);
 
 /* One-shot synthesis (convenience wrapper over streaming engine). */
 AETHERTTS_API AetherTtsAudio* AetherTtsSynthesize(

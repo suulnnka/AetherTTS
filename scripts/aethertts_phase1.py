@@ -4781,7 +4781,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
     last_backup_t = time.time()
     eval_every = max(300, total_steps // 10)
     preview_text = "你好，请问今天北京的天气怎么样？" if CFG["dataset_source"] != "ljspeech" else "Hello, how is the weather today?"
-    pbar = tqdm(total=total_steps, initial=step, desc=f"Train {exp_name}")
+    pbar = tqdm(total=total_steps, initial=step)
 
     def _save_resumable_latest(cur_step: int):
         nonlocal last_backup_t

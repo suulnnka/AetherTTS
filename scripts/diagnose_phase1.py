@@ -18,10 +18,8 @@ AetherTTS Phase 1 (a9) 深度诊断与 ChunkAttn 提速校验脚本。
 import argparse
 import json
 import math
-import os
 import re
 import sys
-import time
 import unicodedata
 from pathlib import Path
 
@@ -320,7 +318,7 @@ def section_c_aligner_forensics(model, frontend, meta: dict, manifest_dir: Path,
         soft_max_ps, eff_toks_l, diag_devs, bos_rs, eos_rs, pct_d1_mid = [], [], [], [], [], []
         dur_maes, dur_rs, len_ratios = [], [], []
         for u_idx, e in enumerate(entries):
-            pids, lids, bids, tl, mels, f0s, es, uvs, ml, items = make_batch([e], manifest_dir, stats, n_mels, device)
+            pids, lids, bids, tl, mels, _, _, _, ml, items = make_batch([e], manifest_dir, stats, n_mels, device)
             T_b, F_b = int(tl[0].item()), int(ml[0].item())
             tmask = torch.ones(1, T_b, device=device, dtype=torch.bool)
             mmask = torch.ones(1, F_b, device=device, dtype=torch.bool)

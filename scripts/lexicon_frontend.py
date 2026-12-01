@@ -4,18 +4,21 @@ AetherTTS 零第三方依赖纯标准库双语静态词典前端 + 零延迟推�
 
 特点（与 C++17 核心 cpp/src/lexicon_frontend.cpp 保持完全一致的算法与协议）：
 1. 推理期彻底移除 jieba / pypinyin / g2p_en / nltk 依赖，仅使用 Python 标准库读取
-   由 scripts/build_lexicon.py 离线编译的 TSV 静态词典（zh_chars.tsv / zh_words.tsv / en_words.tsv）。
+   由 scripts/build_lexicon.py 离线编译的 TSV 静态词典（zh_chars.tsv / zh_words.tsv / en_words.tsv，
+   以及可选的人工维护补充词典 en_extra.tsv）。
 2. 内置与 jieba 数学等价的 DAG 动态规划分词 + 多音词表覆盖 + 儿化 / 一不 / 三声变调 + 韵律边界。
-3. SpeculativeStreamingFrontend 实现 **0 字前端延迟**：
+3. 内置中英文本正则化 (TN)：基数 / 小数 / 千分位 / 正负号 / 百分比 / 时间 / 日期 / 区间 / 比分 / 分数 /
+   序数 / 年代 / 电话号码逐位 / 货币 / 温度，以及紧跟数字的中文量词（含 "2" 读 "两"）。
+4. 英文：缩写展开 (mr. / e.g. / u.s.)、全大写缩略词按字母读、驼峰词切分 (ChatGPT -> chat + GPT)、
+   标准字母名、OOV 词按词典复合切分，最后才退化为逐字母拼读。
+5. SpeculativeStreamingFrontend 实现 **0 字前端延迟**：
    - 中文字符随到随发音素，不再在前端 queue 住 2 个字；
-   - 后续字符到达后若改变多音字/变调/儿化/词界或数字/英文词，则发出 ("patch", from_global_idx, ...)
-     通知下游修改仍停留在 L=8 前瞻缓存中的未提交音素；
-   - 通过「原子音节提交屏障 (ph_start < committed_count)」冻结已提交音节，永不改动已生成语音，
-     也绝不会造成半个音节被截断破坏。
+   - 数字 / 时间等表达式整体作为一个可重解析单元，随字符到达逐步推测发射（"12:" -> "12:3" -> "12:30"），
+     后续字符改变读法时向未提交的前瞻缓冲发送 ("patch", from_global_idx, ...)；
+   - 通过「原子音节提交屏障 (ph_start < committed_count)」冻结已提交音节，永不改动已生成语音。
 """
 import math
 import re
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -53,11 +56,6 @@ _W_RESTORE = {
 _ABBREV_RESTORE = {"iu": "iou", "ui": "uei", "un": "uen"}
 _NASAL_SYL_MAP = {"hm": ("h", "en"), "hng": ("h", "eng"), "m": ("m", "u"), "n": ("n", "en"), "ng": ("n", "eng")}
 _ENCLITIC_PARTICLES = {"的", "地", "得", "了", "着", "过", "们"}
-_EN_ONES = [
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
-]
-_EN_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
 NON_ERHUA_WORDS = {
     "儿童", "儿子", "儿女", "儿科", "儿歌", "儿媳", "儿孙", "儿戏", "儿时", "儿茶",
     "而且", "而后", "而是", "而今", "而已", "耳朵", "耳垂", "耳机", "耳光", "耳目",
@@ -71,8 +69,90 @@ _DIGITS_ZH = set("零一二三四五六七八九十百千万亿")
 _YI_KEEP_PREV = {"第", "唯", "统", "初", "十", "零"}
 _YI_KEEP_NEXT = {"月", "号", "楼", "班", "路", "年"}
 _YI_DIGIT_EXEMPT = {"一", "般", "起", "直", "定", "下", "样", "切", "致", "共", "点", "会"}
-_PUNC_MAP = {"，": ",", "。": ".", "？": "?", "！": "!", "；": ";", "：": ":", "、": ",", "—": ",", "…": "."}
+_PUNC_MAP = {
+    "，": ",", "。": ".", "？": "?", "！": "!", "；": ";", "：": ":", "、": ",", "—": ",", "…": ".",
+    "−": "-", "–": "-", "―": "-", "’": "'", "‘": "'", "¥": "￥",
+}
 _PUNC_SET = set(",.?!;:")
+
+# ---------------------------------------------------------------------------
+# 英文数字词表（与 scripts/text_frontend.py 训练期规则同源）
+# ---------------------------------------------------------------------------
+_EN_ONES = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+]
+_EN_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+_EN_SCALES = ["", " thousand", " million", " billion", " trillion", " quadrillion", " quintillion"]
+_EN_ORD_SMALL = {1: "first", 2: "second", 3: "third", 5: "fifth", 8: "eighth", 9: "ninth", 12: "twelfth"}
+_EN_MONTHS = [
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+]
+# 标准字母名（与 CMUdict 单字母词条一致；"a" 取字母名而非冠词）
+_EN_LETTER_NAMES = {
+    "a": "EY1", "b": "B IY1", "c": "S IY1", "d": "D IY1", "e": "IY1", "f": "EH1 F", "g": "JH IY1",
+    "h": "EY1 CH", "i": "AY1", "j": "JH EY1", "k": "K EY1", "l": "EH1 L", "m": "EH1 M", "n": "EH1 N",
+    "o": "OW1", "p": "P IY1", "q": "K Y UW1", "r": "AA1 R", "s": "EH1 S", "t": "T IY1", "u": "Y UW1",
+    "v": "V IY1", "w": "D AH1 B AH0 L Y UW0", "x": "EH1 K S", "y": "W AY1", "z": "Z IY1",
+}
+# 带句点缩写 -> 展开（键不含末尾句点；"e.g" / "i.e" / "a.m" / "p.m" 为多点形式）
+_EN_ABBREV = {
+    "mr": "mister", "mrs": "missus", "dr": "doctor", "prof": "professor", "vs": "versus",
+    "etc": "et cetera", "inc": "incorporated", "ltd": "limited", "co": "company", "no": "number",
+    "mt": "mount", "jr": "junior", "sr": "senior", "ave": "avenue", "blvd": "boulevard", "rd": "road",
+    "ct": "court", "dept": "department", "approx": "approximately", "gov": "government", "hr": "hours",
+    "jan": "january", "feb": "february", "mar": "march", "apr": "april", "jun": "june", "jul": "july",
+    "aug": "august", "sep": "september", "sept": "september", "oct": "october", "nov": "november", "dec": "december",
+    "e.g": "for example", "i.e": "that is", "a.m": "am", "p.m": "pm",
+    "u.s": "us", "u.s.a": "usa", "u.k": "uk", "u.n": "un", "e.u": "eu", "d.c": "dc", "n.y": "ny",
+    "ph.d": "phd", "m.d": "md", "b.a": "ba", "m.a": "ma", "m.b.a": "mba",
+}
+# 展开结果全是单字母的（u.s -> U S）按字母名读
+_EN_ABBREV_SINGLE = {"us", "usa", "uk", "un", "eu", "dc", "ny", "phd", "md", "ba", "ma", "mba", "am", "pm"}
+_EN_ABBREV_DOTTED = {"e.g", "i.e", "a.m", "p.m"}
+_EN_ABBREV_NEEDS_NUMBER = {"no"}  # "no." 仅在后面紧跟数字时读 number
+_EN_INITIALISM_PARTS = {"ph", "md", "dj", "mc", "vp"}  # Ph.D. / M.D. 中按字母读的 2 字母段
+# 全大写且 ≤3 字母时仍应按字母读的普通小词（US / IT / AM ...），词典里它们是另一种读法
+_EN_CAPS_COMMON_WORDS = {
+    "us", "it", "am", "un", "id", "io", "as", "at", "in", "on", "or", "to", "by", "of", "is", "be",
+    "do", "go", "no", "so", "up", "we", "he", "me", "my", "if", "an", "ex", "er", "ms", "pr",
+    "qa", "ap", "ac", "bc", "ad", "bp", "ep", "lp", "oh", "hi", "lo", "re", "im", "um", "uh", "ma", "pa", "ba", "da",
+}
+# 缩写粘着词（'s / 're ...），仅在整词未命中词典时使用
+_EN_CLITICS = {"d": "D", "ll": "AH0 L", "re": "ER0", "ve": "V", "m": "M"}
+_EN_CLITIC_S_HIZ = ("s", "x", "z", "ch", "sh")  # 词干以这些结尾时 's 读 IH1 Z
+_EN_NUM_SEPARATORS = ".,:/-~"
+
+# ---------------------------------------------------------------------------
+# 中文数字 / 单位表
+# ---------------------------------------------------------------------------
+_ZH_DIGIT_CHARS = "零一二三四五六七八九"
+_ZH_SECTION_UNITS = ["", "万", "亿", "万亿"]
+# 可紧跟在阿拉伯数字后面的中文量词 / 单位（流式前端做最长前缀匹配后并入同一音节串）
+_ZH_NUM_UNITS = [
+    "年", "月", "日", "号", "天", "周", "星期", "礼拜", "小时", "分钟", "分", "秒", "点", "时", "季度",
+    "年度", "年代", "世纪", "点钟", "点半", "点多", "月份", "月底",
+    "岁", "个", "位", "名", "只", "条", "辆", "艘", "架", "颗", "棵", "张", "把", "块", "家", "种", "次",
+    "回", "遍", "间", "座", "份", "双", "对", "群", "排", "层", "楼", "期", "页", "章", "篇", "封", "桶",
+    "瓶", "杯", "盒", "袋", "本", "支", "枚", "倍", "成", "折", "度", "元", "角", "毛", "斤", "克",
+    "千克", "公斤", "吨", "米", "千米", "公里", "厘米", "毫米", "升", "毫升", "人", "届", "场", "部",
+    "台", "套", "件", "顿", "道", "句", "字", "声", "下", "起", "票", "股", "个月", "周年",
+    "万", "亿", "百", "千", "万人", "亿元", "万元", "万股",
+]
+_ZH_NUM_UNIT_SET = set(_ZH_NUM_UNITS)
+_ZH_UNIT_PREFIXES = {u[:k] for u in _ZH_NUM_UNITS for k in range(1, len(u) + 1)}
+_ZH_YEAR_UNITS = {"年", "年度", "年代"}
+# 这些单位前面的 "2" 不读 "两"（二月 / 二日 / 二号 ...）
+_ZH_NO_LIANG_UNITS = {"月", "日", "号", "世纪", "年度", "年代"}
+# ≥3 位数字遇到这些单位时逐位读（1203室 / 302路）
+_ZH_ID_UNITS = {"号", "室", "房", "座", "栋", "路", "线", "单元", "车厢"}
+_ZH_TEMP = {"c": "摄氏度", "f": "华氏度", "deg": "度"}
+_ZH_CUR = {"yuan": "元", "dollar": "美元", "euro": "欧元", "pound": "英镑"}
+_EN_CUR = {"yuan": "yuan", "dollar": "dollar", "euro": "euro", "pound": "pound"}
+_CUR_PREFIX = {"￥": "yuan", "¥": "yuan", "$": "dollar", "€": "euro", "£": "pound"}
+_NUM_PREFIX_CHARS = "-+±￥¥$€£"
+_TEMP_SUFFIX = {"℃": "°c", "℉": "°f", "°": "°"}
 
 
 @dataclass
@@ -92,8 +172,15 @@ class _EmittedUnit:
 
 
 def _is_cjk(ch: str) -> bool:
-    o = ord(ch)
-    return 0x4E00 <= o <= 0x9FFF
+    return bool(ch) and 0x4E00 <= ord(ch[0]) <= 0x9FFF
+
+
+def _is_digit(ch: str) -> bool:
+    return bool(ch) and "0" <= ch[0] <= "9"
+
+
+def _is_alpha(ch: str) -> bool:
+    return bool(ch) and (("a" <= ch[0] <= "z") or ("A" <= ch[0] <= "Z"))
 
 
 def _normalize_char(ch: str) -> str:
@@ -103,6 +190,518 @@ def _normalize_char(ch: str) -> str:
     elif o == 0x3000:
         return " "
     return _PUNC_MAP.get(ch, ch)
+
+
+def _split_zh_syllable(syl: str) -> List[str]:
+    syl = syl.strip().lower().replace("ü", "v").replace("u:", "v").replace("ê", "e")
+    if not syl:
+        return []
+    tone = syl[-1] if syl[-1] in "12345" else "5"
+    body = syl[:-1] if syl[-1] in "12345" else syl
+    if not body:
+        return []
+    if body in _NASAL_SYL_MAP:
+        ini_n, fin_n = _NASAL_SYL_MAP[body]
+        return [f"zh_{ini_n}", f"zh_{fin_n}{tone}"]
+    has_erhua = False
+    if len(body) > 1 and body.endswith("r") and body != "er":
+        has_erhua = True
+        body = body[:-1]
+    if body == "er":
+        return [f"zh_er{tone}"]
+    ini = ""
+    for cand in _ZH_INITIALS_DESC:
+        if body.startswith(cand) and len(body) > len(cand):
+            ini = cand
+            body = body[len(cand) :]
+            break
+    if body == "i":
+        if ini in ("z", "c", "s"):
+            body = "ii"
+        elif ini in ("zh", "ch", "sh", "r"):
+            body = "iii"
+    elif ini == "y" and body in _Y_RESTORE:
+        body = _Y_RESTORE[body]
+    elif ini == "w" and body in _W_RESTORE:
+        body = _W_RESTORE[body]
+    elif ini in ("j", "q", "x") and body in ("u", "ue", "uan", "un"):
+        body = {"u": "v", "ue": "ve", "uan": "van", "un": "vn"}[body]
+    elif ini in ("n", "l") and body == "ue":
+        body = "ve"
+    elif body in _ABBREV_RESTORE:
+        body = _ABBREV_RESTORE[body]
+    toks = []
+    if ini:
+        toks.append(f"zh_{ini}")
+    toks.append(f"zh_{body}{tone}")
+    if has_erhua:
+        toks.append("zh_er_coda")
+    return toks
+
+
+# ---------------------------------------------------------------------------
+# 数字读法：中文
+# ---------------------------------------------------------------------------
+def _zh_section(s: int) -> str:
+    """1..9999 的四位段（一零一十 / 一千零一 ...）。"""
+    d = _ZH_DIGIT_CHARS
+    th, hu, te, on = s // 1000, (s // 100) % 10, (s // 10) % 10, s % 10
+    out = ""
+    if th:
+        out += d[th] + "千"
+    if hu:
+        out += d[hu] + "百"
+    elif th and (te or on) and not out.endswith("零"):
+        out += "零"
+    if te:
+        out += d[te] + "十"
+    elif (th or hu) and on and not out.endswith("零"):
+        out += "零"
+    if on:
+        out += d[on]
+    return out
+
+
+_ZH_LIANG_POWERS = {200: "两百", 2000: "两千", 20000: "两万", 200000000: "两亿"}
+
+
+def _zh_cardinal(n: int, liang: bool = False) -> str:
+    """中文基数词（支持到万亿级）；liang=True 时 2 / 200 / 2000 / 2万 / 2亿 读 "两"。"""
+    if n == 0:
+        return "零"
+    if n < 10:
+        return "两" if (liang and n == 2) else _ZH_DIGIT_CHARS[n]
+    if n < 20:
+        return "十" + ("" if n == 10 else _ZH_DIGIT_CHARS[n % 10])
+    if liang and n in _ZH_LIANG_POWERS:
+        return _ZH_LIANG_POWERS[n]
+    sections = []
+    m = n
+    while m > 0:
+        sections.append(m % 10000)
+        m //= 10000
+    parts: List[str] = []
+    for i in range(len(sections) - 1, -1, -1):
+        s = sections[i]
+        if s == 0:
+            if parts and not parts[-1].endswith("零"):
+                parts.append("零")
+            continue
+        if i < len(sections) - 1 and s < 1000 and parts and not parts[-1].endswith("零"):
+            parts.append("零")
+        sec = _zh_section(s)
+        if i > 0 and 10 <= s < 20:
+            sec = sec[1:]  # 十万 / 十五亿，不读 "一十万"
+        parts.append(sec + _ZH_SECTION_UNITS[i])
+    return "".join(parts).rstrip("零")
+
+
+def _zh_digits(s: str) -> str:
+    return "".join(_ZH_DIGIT_CHARS[int(c)] for c in s if _is_digit(c))
+
+
+# ---------------------------------------------------------------------------
+# 数字读法：英文
+# ---------------------------------------------------------------------------
+def _en_three(v: int) -> str:
+    if v < 20:
+        return _EN_ONES[v]
+    if v < 100:
+        return _EN_TENS[v // 10] + ("" if v % 10 == 0 else " " + _EN_ONES[v % 10])
+    return _EN_ONES[v // 100] + " hundred" + ("" if v % 100 == 0 else " " + _en_three(v % 100))
+
+
+def _en_cardinal(n: int) -> str:
+    if n == 0:
+        return "zero"
+    if n >= 10 ** 21:
+        return " ".join(_EN_ONES[int(c)] for c in str(n))
+    parts = []
+    for i, scale in enumerate(_EN_SCALES):
+        v = (n // (1000 ** i)) % 1000
+        if v:
+            parts.append(_en_three(v) + scale)
+    return " ".join(reversed(parts))
+
+
+def _en_ordinal(n: int) -> str:
+    r, o = n % 100, n % 10
+
+    def _with_head(head_num: int, last: str) -> str:
+        return (_en_cardinal(head_num) + " " if head_num > 0 else "") + last
+
+    if 0 < r < 13:
+        return _with_head(n - r, _EN_ORD_SMALL.get(r, _EN_ONES[r] + "th"))
+    if 13 <= r <= 19:
+        return _with_head(n - r, _EN_ONES[r] + "th")
+    if r % 10 == 0:
+        if 20 <= r <= 90:
+            return _with_head(n - r, _EN_TENS[r // 10][:-1] + "ieth")
+        words = _en_cardinal(n).split()
+        words[-1] += "th"
+        return " ".join(words)
+    return _with_head(n - o, _EN_ORD_SMALL.get(o, _EN_ONES[o] + "th"))
+
+
+def _en_year(n: int) -> str:
+    hi, lo = n // 100, n % 100
+    if 2010 <= n <= 2099:
+        return f"{_en_cardinal(hi)} {_en_cardinal(lo)}"
+    if n >= 2000:
+        return "two thousand" + ("" if lo == 0 else " " + _en_cardinal(lo))
+    if lo == 0:
+        return f"{_en_cardinal(hi)} hundred"
+    if lo < 10:
+        return f"{_en_cardinal(hi)} oh {_en_cardinal(lo)}"
+    return f"{_en_cardinal(hi)} {_en_cardinal(lo)}"
+
+
+def _en_decade(n: int) -> str:
+    hi, lo = n // 100, n % 100
+    if n == 2000:
+        return "two thousands"
+    if hi == 0:
+        return _EN_TENS[lo // 10][:-1] + "ies" if lo >= 20 else _en_cardinal(n) + "s"
+    if lo == 0:
+        return f"{_en_cardinal(hi)} hundreds"
+    if lo == 10:
+        return f"{_en_cardinal(hi)} tens"
+    return f"{_en_cardinal(hi)} {_EN_TENS[lo // 10][:-1]}ies"
+
+
+def _en_digits(s: str) -> List[str]:
+    return [_EN_ONES[int(c)] for c in s if _is_digit(c)]
+
+
+def _en_time(h: int, m: int, sec: int, has_ampm: bool) -> List[str]:
+    words = _en_cardinal(h).split()
+    if m == 0 and sec == 0:
+        if not has_ampm:
+            words.append("o'clock")
+    else:
+        if m:
+            words.extend(["oh"] + _en_cardinal(m).split() if m < 10 else _en_cardinal(m).split())
+        if sec:
+            words.extend(_en_cardinal(sec).split() + ["seconds"])
+    return words
+
+
+def _en_code_digits(d: str) -> List[str]:
+    """紧跟字母的 3–4 位编码：1080p -> ten eighty，720p -> seven twenty，h264 -> two six four。"""
+    if len(d) == 4 and d[0] in "12":
+        return _en_cardinal(int(d[:2])).split() + _en_cardinal(int(d[2:])).split()
+    if len(d) == 3:
+        return _en_cardinal(int(d[:1])).split() + _en_cardinal(int(d[1:])).split()
+    return _en_digits(d)
+
+
+def _num_split(body: str) -> Tuple[List[str], List[str], str]:
+    """数字主体 -> (数字段, 段间分隔符, 末尾悬挂分隔符)。"""
+    toks = re.split(r"([.,:/~-])", body)
+    groups, seps = toks[0::2], toks[1::2]
+    trailing = ""
+    if body and body[-1] in _EN_NUM_SEPARATORS:
+        trailing = seps.pop()
+        groups.pop()
+    return groups, seps, trailing
+
+
+def normalize_number(
+    raw: str, is_zh: bool, final: bool, next_letter: str = "", zh_unit: str = "", no_liang: bool = False
+) -> List[Tuple[str, object]]:
+    """数字表达式 -> 朗读片段列表 [("zh", 文本) | ("en", [词, ...]) | ("punct", 符号)]。
+
+    raw 可含：正负 / 货币前缀，数字段与 . , : / - ~ 分隔符，以及已并入的后缀（% / °c / °f / ° /
+    st|nd|rd|th / am|pm / s）。final=False 为流式推测读法（末尾悬挂分隔符与未写满的千分位段先不读）；
+    final=True 为定稿读法（悬挂分隔符按标点输出："2026." -> "二零二六" + "."）。
+    zh_unit 是紧跟数字的中文量词（由流式前端匹配），并入同一音节串以保留跨字变调。
+    next_letter 是紧跟数字的字母（"1080p" 的 "p"），用于编码 / 分辨率读法。
+    """
+    seg_zh: List[str] = []
+    items: List[Tuple[str, object]] = []
+
+    def flush():
+        if seg_zh:
+            items.append(("zh", "".join(seg_zh)) if is_zh else ("en", " ".join(seg_zh).split()))
+            seg_zh.clear()
+
+    s = raw
+    sign, cur = "", ""
+    while s and s[0] in _NUM_PREFIX_CHARS:
+        c, s = s[0], s[1:]
+        if c in _CUR_PREFIX:
+            cur = _CUR_PREFIX[c]
+        elif c == "-":
+            sign = "neg"
+        elif c == "+":
+            sign = "pos"
+        else:
+            sign = "pm"
+    pct = s.endswith("%")
+    if pct:
+        s = s[:-1]
+    temp = ""
+    if s.endswith("°c"):
+        temp, s = "c", s[:-2]
+    elif s.endswith("°f"):
+        temp, s = "f", s[:-2]
+    elif s.endswith("°"):
+        temp, s = "deg", s[:-1]
+    ord_sfx = ""
+    m = re.search(r"\d(st|nd|rd|th)$", s)
+    if m:
+        ord_sfx, s = m.group(1), s[: -len(m.group(1))]
+    ampm = ""
+    decade = False
+    if not is_zh:
+        m = re.search(r"\d(am|pm)$", s)
+        if m:
+            ampm, s = m.group(1), s[:-2]
+        elif len(s) >= 2 and s.endswith("s") and _is_digit(s[-2]):
+            decade, s = True, s[:-1]
+
+    groups, seps, trailing = _num_split(s)
+    if len(groups) > 1 and groups[0] == "":
+        groups[0] = "0"  # ".5" -> 0.5
+    if not groups or any((not g) or not g.isdigit() for g in groups):
+        flush()
+        items.append(("zh", _zh_digits(s)) if is_zh else ("en", _en_digits(s)))
+        return items
+
+    liang = bool(zh_unit) and zh_unit not in _ZH_NO_LIANG_UNITS and not no_liang
+    cents: Optional[str] = None
+    # pieces: ("num", 中文串, [英文词]) | ("punct", 符号)
+    pieces: List[Tuple[str, object, object]] = []
+
+    def plain(d: str):
+        if len(d) > 18:  # 超出 64 位范围的超长数字：逐位读
+            pieces.append(("num", _zh_digits(d), _en_digits(d)))
+            return
+        pieces.append(("num", _zh_cardinal(int(d), liang), _en_cardinal(int(d)).split()))
+
+    def single(d: str):
+        """无分隔符的单段数字（含年份 / 电话号码 / 编码 / 序数 / 年代规则）。"""
+        n = int(d) if len(d) <= 18 else 10 ** 19  # 超长：落入逐位读分支
+        code_like = len(d) >= 11 or (8 <= len(d) <= 10 and n % 10 ** 6 != 0)  # 手机号 / 编码逐位读（整百万的读作数量）
+        if is_zh:
+            if (
+                code_like
+                or len(d) > 18
+                or (len(d) > 1 and d[0] == "0")
+                or (len(d) == 4 and zh_unit in _ZH_YEAR_UNITS)
+                or (len(d) == 4 and 1900 <= n <= 2099 and not cur and not zh_unit and not pct)
+                or (zh_unit in _ZH_ID_UNITS and len(d) >= 3)
+                or (next_letter and (len(d) >= 4 or d[-1] != "0" or next_letter in "pi"))
+            ):
+                z = _zh_digits(d)
+            else:
+                z = _zh_cardinal(n, liang)
+            pieces.append(("num", z, []))
+            return
+        if code_like or len(d) > 18 or (len(d) > 1 and d[0] == "0"):
+            e = _en_digits(d)
+        elif decade and len(d) in (2, 4):
+            e = _en_decade(n).split()
+        elif ord_sfx:
+            e = _en_ordinal(n).split()
+        elif next_letter and len(d) >= 3 and (len(d) >= 4 or d[-1] != "0" or next_letter in "pi"):
+            e = _en_code_digits(d) if next_letter in "pi" else _en_digits(d)
+        elif len(d) == 4 and 1000 <= n <= 2999 and not cur and not ampm and not pct:
+            e = _en_year(n).split()
+        else:
+            e = _en_cardinal(n).split()
+        pieces.append(("num", "", e))
+
+    def conn(zh: str, en: List[str]):
+        pieces.append(("num", zh, en))
+
+    def time_read(gs: List[str]):
+        h = int(gs[0])
+        mi = int(gs[1]) if len(gs) > 1 else 0
+        sec = int(gs[2]) if len(gs) > 2 else 0
+        if is_zh:
+            z = [_zh_cardinal(h), "点"]
+            if mi == 0 and sec == 0:
+                z.append("整")
+            else:
+                if mi:
+                    z.append((_zh_cardinal(mi) if mi >= 10 else "零" + _ZH_DIGIT_CHARS[mi]) + "分")
+                if sec:
+                    z.append((_zh_cardinal(sec) if sec >= 10 else "零" + _ZH_DIGIT_CHARS[sec]) + "秒")
+            pieces.append(("num", "".join(z), []))
+        else:
+            pieces.append(("num", "", _en_time(h, mi, sec, bool(ampm))))
+
+    unit_consumed = False  # 日期后的 "日 / 号" 已并入读法，不再重复追加
+
+    def date_read(gs: List[str]):
+        nonlocal unit_consumed
+        g = list(gs)
+        year = ""
+        if len(g) == 3 or (len(g) == 2 and len(g[0]) == 4):
+            year, g = g[0], g[1:]
+        if is_zh:
+            z = ((_zh_digits(year) + "年") if year else "") + _zh_cardinal(int(g[0])) + "月"
+            if len(g) > 1:
+                z += _zh_cardinal(int(g[1])) + ("号" if zh_unit == "号" else "日")
+                unit_consumed = zh_unit in ("日", "号")
+            pieces.append(("num", z, []))
+        else:
+            e = [_EN_MONTHS[int(g[0]) - 1]]
+            if len(g) > 1:
+                e.extend(_en_ordinal(int(g[1])).split())
+            if year:
+                ny = int(year)
+                e.extend((_en_year(ny) if 1000 <= ny <= 2999 else _en_cardinal(ny)).split())
+            pieces.append(("num", "", e))
+
+    def frac_read(gs: List[str]):
+        a, b = int(gs[0]), int(gs[1])
+        if is_zh:
+            pieces.append(("num", f"{_zh_cardinal(b)}分之{_zh_cardinal(a)}", []))
+            return
+        if (a, b) == (1, 2):
+            e = ["one", "half"]
+        elif (a, b) == (1, 4):
+            e = ["one", "quarter"]
+        elif b in (2, 4):
+            e = _en_cardinal(a).split() + ["halves" if b == 2 else "quarters"]
+        else:
+            e = _en_cardinal(a).split()
+            ord_words = _en_ordinal(b).split()
+            e.append(ord_words[-1] + ("s" if a > 1 else ""))
+        pieces.append(("num", "", e))
+
+    def ratio_read(gs: List[str]):
+        for i, g in enumerate(gs):
+            if i:
+                conn("比", ["to"])
+            single(g)
+
+    def range_read(gs: List[str]):
+        for i, g in enumerate(gs):
+            if i:
+                conn("到", ["to"])
+            single(g)
+
+    def two_digit_ok(g: str) -> bool:
+        return len(g) == 2 and int(g) <= 59
+
+    if not seps:
+        single(groups[0])
+    elif all(sp == "," for sp in seps):
+        complete = 1 <= len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:])
+        if complete:
+            plain("".join(groups))
+        elif not final:
+            full = groups[:-1]
+            if len(full) >= 2 and all(len(g) == 3 for g in full[1:]):
+                plain("".join(full))
+            else:
+                single(full[0])
+            trailing = ""  # 流式：未写满的最后一段与逗号先不读
+        else:
+            for i, g in enumerate(groups):
+                if i:
+                    pieces.append(("punct", ","))
+                single(g)
+    elif seps == ["."] and len(groups) == 2:
+        if cur and len(groups[1]) == 2 and not is_zh:
+            cents = groups[1]
+            pieces.append(("num", "", _en_cardinal(int(groups[0])).split()))
+        else:
+            plain(groups[0])
+            conn("点", ["point"])
+            pieces.append(("num", _zh_digits(groups[1]), _en_digits(groups[1])))
+    elif all(sp == "." for sp in seps):  # 版本号 1.2.3
+        plain(groups[0])
+        for g in groups[1:]:
+            conn("点", ["point"])
+            pieces.append(("num", _zh_digits(g), _en_digits(g)))
+    elif all(sp == ":" for sp in seps) and len(groups) in (2, 3):
+        h = groups[0]
+        ok = 1 <= len(h) <= 2 and int(h) <= 23 and all(two_digit_ok(g) for g in groups[1:])
+        if not ok and not final and len(groups) == 2 and len(groups[1]) == 1 and int(h) <= 23:
+            ok = True  # 流式：分钟数还没写完
+        if ok and not (ampm and int(h) > 12):
+            time_read(groups)
+        elif len(groups) == 2:
+            ratio_read(groups)
+        else:
+            for i, g in enumerate(groups):
+                if i:
+                    pieces.append(("punct", ":"))
+                single(g)
+    elif all(sp == seps[0] for sp in seps) and seps[0] in "-/" and len(groups) in (2, 3):
+        sp = seps[0]
+        is_date = False
+        if len(groups) == 3:
+            y, mo, dd = groups
+            is_date = len(y) == 4 and 1000 <= int(y) <= 2999 and 1 <= int(mo) <= 12 and 1 <= int(dd) <= 31
+        elif not (pct or cur or temp or ampm):  # 带百分比 / 货币 / 温度的是数量，不是日期
+            a, b = groups
+            if len(a) == 4 and 1000 <= int(a) <= 2999 and 1 <= int(b) <= 12:
+                is_date = True  # 2026-11 / 2026/11
+            elif sp == "/":
+                is_date = 1 <= int(a) <= 12 and 1 <= int(b) <= 31 and (int(b) > 12 or zh_unit in ("日", "号"))
+            else:
+                is_date = 1 <= int(a) <= 12 and 1 <= int(b) <= 31 and zh_unit in ("日", "号")  # "11-30号"
+        if is_date:
+            date_read(groups)
+        elif sp == "/" and len(groups) == 2 and 1 <= int(groups[0]) <= 12 and 2 <= int(groups[1]) <= 12:
+            frac_read(groups)
+        elif sp == "/":
+            ratio_read(groups)
+        else:
+            range_read(groups)
+    else:
+        for i, g in enumerate(groups):
+            if i and seps[i - 1] in ".,:":
+                pieces.append(("punct", seps[i - 1]))
+            single(g)
+
+    if trailing and final and trailing in ".,:":
+        pieces.append(("punct", trailing))
+
+    # ---- 前后缀组装 ----
+    pre_zh: List[str] = []
+    pre_en: List[str] = []
+    if sign:
+        pre_zh.append({"neg": "负", "pos": "加", "pm": "正负"}[sign])
+        pre_en.extend({"neg": ["minus"], "pos": ["plus"], "pm": ["plus or minus"]}[sign])
+    if ord_sfx and is_zh:
+        pre_zh.append("第")
+    if pct and is_zh:
+        pre_zh.append("百分之")
+    num_idx = [i for i, p in enumerate(pieces) if p[0] == "num"]
+    last_num = num_idx[-1] if num_idx else -1
+    for i, p in enumerate(pieces):
+        if p[0] == "punct":
+            flush()
+            items.append(("punct", p[1]))
+            continue
+        zh, en = p[1], list(p[2])
+        if i == last_num:
+            if is_zh:
+                zh = zh + ("" if unit_consumed else zh_unit) + _ZH_TEMP.get(temp, "") + _ZH_CUR.get(cur, "")
+            else:
+                if cents is not None:
+                    iv = int(groups[0])
+                    en += [cur + ("" if iv == 1 else "s"), _en_cardinal(int(cents)), ("cent" if int(cents) == 1 else "cents")]
+                elif cur:
+                    iv = int(re.sub(r"\D", "", "".join(groups)) or "0")
+                    en += [cur + ("" if (iv == 1 or cur == "yuan") else "s")]
+                if pct:
+                    en.append("percent")
+                en += {"c": ["degrees", "celsius"], "f": ["degrees", "fahrenheit"], "deg": ["degrees"]}.get(temp, [])
+                if ampm:
+                    en.extend(list(ampm))
+        seg_zh.extend(pre_zh if is_zh else pre_en)
+        pre_zh = []
+        pre_en = []
+        seg_zh.append(zh) if is_zh else seg_zh.extend(en)
+    flush()
+    return items
 
 
 class LexiconPhonemeFrontend:
@@ -148,9 +747,10 @@ class LexiconPhonemeFrontend:
         chars_p = self.lexicon_dir / "zh_chars.tsv"
         words_p = self.lexicon_dir / "zh_words.tsv"
         en_p = self.lexicon_dir / "en_words.tsv"
+        extra_p = self.lexicon_dir / "en_extra.tsv"
 
         has_zh = chars_p.exists() and words_p.exists()
-        has_en = en_p.exists()
+        has_en = en_p.exists() or extra_p.exists()
         if not has_zh and not has_en:
             raise FileNotFoundError(
                 f"未找到静态词典文件 ({chars_p}/{words_p} 或 {en_p})，请先运行: "
@@ -191,15 +791,20 @@ class LexiconPhonemeFrontend:
 
         self.log_total_freq = math.log(max(total_freq, 1.0))
 
-        if has_en:
-            with open(en_p, "r", encoding="utf-8") as f:
+        # 英文词典：en_words.tsv（CMUdict）之后加载人工维护的 en_extra.tsv（优先级更高）
+        for p in (en_p, extra_p):
+            if not p.exists():
+                continue
+            with open(p, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.rstrip("\r\n")
-                    if not line:
+                    if not line or line.startswith("#"):
                         continue
                     parts = line.split("\t")
-                    if len(parts) >= 2:
-                        self.en_words[parts[0]] = parts[1].split()
+                    if len(parts) >= 2 and parts[0]:
+                        phs = [f"en_{t}" for t in parts[1].split() if f"en_{t}" in self.tok2id]
+                        if phs:
+                            self.en_words[parts[0].lower()] = phs
 
         if self.default_lang in ("bilingual", "auto"):
             if has_en and not has_zh:
@@ -250,50 +855,7 @@ class LexiconPhonemeFrontend:
 
     @staticmethod
     def _split_zh_syllable(syl: str) -> List[str]:
-        syl = syl.strip().lower().replace("ü", "v").replace("u:", "v").replace("ê", "e")
-        if not syl:
-            return []
-        tone = syl[-1] if syl[-1] in "12345" else "5"
-        body = syl[:-1] if syl[-1] in "12345" else syl
-        if not body:
-            return []
-        if body in _NASAL_SYL_MAP:
-            ini_n, fin_n = _NASAL_SYL_MAP[body]
-            return [f"zh_{ini_n}", f"zh_{fin_n}{tone}"]
-        has_erhua = False
-        if len(body) > 1 and body.endswith("r") and body != "er":
-            has_erhua = True
-            body = body[:-1]
-        if body == "er":
-            return [f"zh_er{tone}"]
-        ini = ""
-        for cand in _ZH_INITIALS_DESC:
-            if body.startswith(cand) and len(body) > len(cand):
-                ini = cand
-                body = body[len(cand) :]
-                break
-        if body == "i":
-            if ini in ("z", "c", "s"):
-                body = "ii"
-            elif ini in ("zh", "ch", "sh", "r"):
-                body = "iii"
-        elif ini == "y" and body in _Y_RESTORE:
-            body = _Y_RESTORE[body]
-        elif ini == "w" and body in _W_RESTORE:
-            body = _W_RESTORE[body]
-        elif ini in ("j", "q", "x") and body in ("u", "ue", "uan", "un"):
-            body = {"u": "v", "ue": "ve", "uan": "van", "un": "vn"}[body]
-        elif ini in ("n", "l") and body == "ue":
-            body = "ve"
-        elif body in _ABBREV_RESTORE:
-            body = _ABBREV_RESTORE[body]
-        toks = []
-        if ini:
-            toks.append(f"zh_{ini}")
-        toks.append(f"zh_{body}{tone}")
-        if has_erhua:
-            toks.append("zh_er_coda")
-        return toks
+        return _split_zh_syllable(syl)
 
     @staticmethod
     def _is_lexical_non_erhua(span: str, idx: int) -> bool:
@@ -474,101 +1036,208 @@ class LexiconPhonemeFrontend:
             units.append(SyllableUnit(c0, c1, toks))
         return units
 
-    def en_word_to_tokens(self, word: str, first_bound: int = 4) -> List[Tuple[int, int, int]]:
-        low = word.lower()
+    # ------------------------------------------------------------------
+    # 英文
+    # ------------------------------------------------------------------
+    def _en_push(self, phs: List[str], arpabets: Sequence[str]):
+        for p in arpabets:
+            t = f"en_{p}"
+            if t in self.tok2id:
+                phs.append(t)
+
+    def _en_letters_phonemes(self, s: str) -> List[str]:
         phs: List[str] = []
+        for ch in s:
+            if ch.isalpha():
+                self._en_push(phs, _EN_LETTER_NAMES[ch.lower()].split())
+        return phs
 
-        def _lookup(k: str) -> bool:
-            ent = self.en_words.get(k)
-            if not ent:
+    def _en_lookup(self, w: str, phs: List[str]) -> bool:
+        """整词 / 连字符 / 所有格 / 粘着形式查词典；命中返回 True 并追加音素。"""
+        ent = self.en_words.get(w)
+        if ent:
+            phs.extend(ent)
+            return True
+        if len(w) == 1 and w.isalpha() and w != "a":  # 孤立单字母按字母名（"a" 冠词由调用方按大小写区分）
+            phs.extend(self._en_letters_phonemes(w))
+            return True
+        base = w[:-1] if (len(w) > 1 and w.endswith("'") and w[:-1] in self.en_words) else ""
+        if base:
+            phs.extend(self.en_words[base])
+            return True
+        if "'" in w and not w.startswith("'"):
+            stem, cl = w.rsplit("'", 1)
+            if stem and cl in _EN_CLITICS and stem in self.en_words:
+                phs.extend(self.en_words[stem])
+                self._en_push(phs, _EN_CLITICS[cl].split())
+                return True
+            if stem and cl == "s" and stem in self.en_words:
+                phs.extend(self.en_words[stem])
+                self._en_push(phs, ["IH1", "Z"] if stem.endswith(_EN_CLITIC_S_HIZ) else ["Z"])
+                return True
+        if "-" in w:
+            parts: List[str] = []
+            for part in w.split("-"):
+                if not part:
+                    continue
+                sub: List[str] = []
+                if not self._en_lookup(part, sub):
+                    if not part.isalpha():
+                        return False
+                    sub = self._en_letters_phonemes(part)
+                parts.extend(sub)
+            if not parts:
                 return False
-            for p in ent:
-                t = f"en_{p}"
-                if t in self.tok2id:
-                    phs.append(t)
-            return bool(phs)
+            phs.extend(parts)
+            return True
+        return False
 
-        if not _lookup(low) and "-" in low:
-            for part in low.split("-"):
-                if part:
-                    _lookup(part)
-        if not phs and len(low) > 2 and low.endswith("'s"):
-            if _lookup(low[:-2]):
-                phs.append("en_Z")
-        if not phs:
-            fb = {"a": "AE1", "e": "EH1", "i": "IH1", "o": "AA1", "u": "AH1"}
-            for ch in low:
-                ap = fb.get(ch, ch.upper() if "a" <= ch <= "z" else "")
-                if ap and f"en_{ap}" in self.tok2id:
-                    phs.append(f"en_{ap}")
-        return [(self.tok2id.get(ph, self.unk_id), 2, first_bound if i == 0 else 0) for i, ph in enumerate(phs)]
+    def _en_part(self, part: str, phs: List[str]) -> None:
+        """复合词 / 驼峰切分出的一段：词典 -> 再切分 -> 字母名。"""
+        if not part:
+            return
+        if self._en_lookup(part, phs):
+            return
+        sub = self._en_compound_split(part)
+        if sub:
+            for p in sub:
+                if not self._en_lookup(p, phs):
+                    phs.extend(self._en_letters_phonemes(p))
+            return
+        phs.extend(self._en_letters_phonemes(part))
 
-    @staticmethod
-    def _num_to_zh(num_str: str) -> str:
-        digits = "零一二三四五六七八九"
-        if "." in num_str:
-            int_p, dec_p = num_str.split(".", 1)
-            return LexiconPhonemeFrontend._num_to_zh(int_p or "0") + "点" + "".join(
-                digits[int(c)] for c in dec_p if c.isdigit()
-            )
-        if not num_str:
-            return ""
-        if len(num_str) > 9:
-            return "".join(digits[int(c)] for c in num_str if c.isdigit())
-        n = int(num_str)
-        if len(num_str) == 4 and 1900 <= n <= 2099:
-            return "".join(digits[int(c)] for c in num_str)
-        if n == 0:
-            return "零"
-        if n < 10:
-            return digits[n]
-        if n < 20:
-            return "十" + ("" if n == 10 else digits[n % 10])
-        if n < 100:
-            return digits[n // 10] + "十" + ("" if n % 10 == 0 else digits[n % 10])
-        if n < 1000:
-            rem = n % 100
-            if rem == 0:
-                return digits[n // 100] + "百"
-            if rem < 10:
-                return digits[n // 100] + "百零" + digits[rem]
-            return digits[n // 100] + "百" + digits[rem // 10] + "十" + ("" if rem % 10 == 0 else digits[rem % 10])
-        return "".join(digits[int(c)] for c in num_str if c.isdigit())
+    def _en_compound_split(self, w: str) -> Optional[List[str]]:
+        """OOV 小写词按词典词切成 2 段（前段必须是 ≥3 字母的词典词，后段为词典词或 2–4 字母的待拼读段）。"""
+        n = len(w)
+        if n < 6 or not w.isalpha():
+            return None
+        best: Optional[List[str]] = None
+        for k in range(3, n - 1):
+            a, b = w[:k], w[k:]
+            if a in self.en_words and (b in self.en_words or 2 <= len(b) <= 4):
+                if best is None or (b in self.en_words and not (best[1] in self.en_words)) or (
+                    (b in self.en_words) == (best[1] in self.en_words) and k > len(best[0])
+                ):
+                    best = [a, b]
+        return best
 
-    @staticmethod
-    def _int_to_en(n: int) -> str:
-        if n == 0:
-            return "zero"
-        if n >= 10 ** 12:
-            return " ".join(_EN_ONES[int(c)] for c in str(n))
+    def _en_dotted_phonemes(self, raw: str) -> List[str]:
+        """带句点的词：缩写展开（mr. -> mister）或首字母逐读（u.s. -> U S，Ph.D. -> P H D）。"""
+        w = raw.lower()
+        core = w.rstrip(".")
+        exp = _EN_ABBREV.get(core)
+        phs: List[str] = []
+        if exp:
+            if exp in _EN_ABBREV_SINGLE:
+                return self._en_letters_phonemes(exp)
+            for i, word in enumerate(exp.split()):
+                if i:
+                    phs.append(" ")
+                phs.extend(self.en_word_phonemes(word))
+            return phs
+        segs_raw = raw.rstrip(".").split(".")
+        segs = [x.lower() for x in segs_raw]
+        if all(x.isalpha() and (len(x) == 1 or (x in _EN_INITIALISM_PARTS and segs_raw[i][:1].isupper())) for i, x in enumerate(segs)):
+            return self._en_letters_phonemes("".join(segs))
+        for i, s in enumerate(segs):
+            if i:
+                phs.append(" ")
+            self._en_part(s, phs)
+        return phs
 
-        def _three(v: int) -> str:
-            if v < 20:
-                return _EN_ONES[v]
-            if v < 100:
-                return _EN_TENS[v // 10] + ("" if v % 10 == 0 else " " + _EN_ONES[v % 10])
-            return _EN_ONES[v // 100] + " hundred" + ("" if v % 100 == 0 else " " + _three(v % 100))
+    def en_word_phonemes(self, raw: str, spell: bool = False) -> List[str]:
+        """英文词 -> 音素名列表（"en_..."），词与词之间用 " " 标记新的韵律词起点。"""
+        phs: List[str] = []
+        if not raw:
+            return phs
+        w = raw.lower()
+        if "." in w:
+            return self._en_dotted_phonemes(raw)
+        if spell and w in ("am", "pm"):
+            return self._en_letters_phonemes(w)
+        if w == "a" and raw == "A":
+            return self._en_letters_phonemes("a")
+        all_caps = raw.isupper() and any(c.isalpha() for c in raw)
+        if all_caps and len(w) <= 3 and w in _EN_CAPS_COMMON_WORDS:
+            return self._en_letters_phonemes(w)
+        if self._en_lookup(w, phs):
+            return phs
+        if all_caps and len(w) <= 5:
+            return self._en_letters_phonemes(w)
+        if any(c.isupper() for c in raw[1:]):
+            parts = _split_camel(raw)
+            merged: List[str] = []
+            for p in parts:
+                if merged and (len(merged[-1]) <= 2 or p.lower() not in self.en_words) and (merged[-1] + p).lower() in self.en_words:
+                    merged[-1] += p
+                else:
+                    merged.append(p)
+            for i, p in enumerate(merged):
+                if i:
+                    phs.append(" ")
+                self._en_part(p.lower(), phs)
+            return phs
+        parts = self._en_compound_split(w)
+        if parts:
+            for i, p in enumerate(parts):
+                if i:
+                    phs.append(" ")
+                self._en_part(p, phs)
+            return phs
+        return self._en_letters_phonemes(w)
 
-        parts = []
-        for i, scale in enumerate(("", " thousand", " million", " billion")):
-            v = (n // (1000 ** i)) % 1000
-            if v:
-                parts.append(_three(v) + scale)
-        return " ".join(reversed(parts))
+    def en_word_to_tokens(
+        self, word: str, first_bound: int = 4, final: bool = False, trailing_period: bool = False, spell: bool = False
+    ) -> List[Tuple[int, int, int]]:
+        phs = self.en_word_phonemes(word, spell=spell)
+        toks: List[Tuple[int, int, int]] = []
+        b = first_bound
+        for ph in phs:
+            if ph == " ":
+                b = 2
+                continue
+            toks.append((self.tok2id.get(ph, self.unk_id), 2, b))
+            b = 0
+        if trailing_period:
+            pid = self.tok2id.get(".", self.unk_id)
+            if pid != self.unk_id:
+                toks.append((pid, 0, 0))
+        return toks
+
+    # ------------------------------------------------------------------
+    # 数字 / TN
+    # ------------------------------------------------------------------
+    def number_tokens(
+        self, raw: str, is_zh: bool, final: bool = False, next_letter: str = "", zh_unit: str = "",
+        no_liang: bool = False, first_bound: int = 4,
+    ) -> List[Tuple[int, int, int]]:
+        toks: List[Tuple[int, int, int]] = []
+        b = first_bound
+        for kind, val in normalize_number(raw, is_zh, final, next_letter, zh_unit, no_liang):
+            if kind == "zh":
+                for u in self.zh_span_to_units(val, first_bound=b):
+                    toks.extend(u.tokens)
+            elif kind == "en":
+                for i, w in enumerate(val):
+                    toks.extend(self.en_word_to_tokens(w, first_bound=(b if i == 0 else 2)))
+            else:
+                pid = self.tok2id.get(val, self.unk_id)
+                if pid != self.unk_id:
+                    toks.append((pid, 0, 0))
+                b = 4
+                continue
+            b = 2
+        return toks
+
+    def normalize_number_text(self, raw: str, is_zh: bool, final: bool = True, zh_unit: str = "") -> str:
+        """调试 / 测试用：返回数字表达式的朗读文本。"""
+        return " ".join(v if k == "zh" else " ".join(v) if k == "en" else v for k, v in normalize_number(raw, is_zh, final, False, zh_unit))
 
     def normalize_zh_number(self, num_str: str, is_percent: bool = False) -> str:
-        body = self._num_to_zh(num_str)
-        return ("百分之" + body) if is_percent else body
+        return self.normalize_number_text(("%" if is_percent else "") + num_str, True)
 
     def normalize_en_number(self, num_str: str, is_percent: bool = False) -> str:
-        if "." in num_str:
-            int_p, dec_p = num_str.split(".", 1)
-            out = self._int_to_en(int(int_p or "0")) + " point " + " ".join(
-                _EN_ONES[int(c)] for c in dec_p if c.isdigit()
-            )
-        else:
-            out = self._int_to_en(int(num_str or "0"))
-        return (out + " percent") if is_percent else out
+        return self.normalize_number_text(("%" if is_percent else "") + num_str, False)
 
     def text_to_ids(self, text: str, default_lang: Optional[str] = None) -> Tuple[List[int], List[int], List[int]]:
         """完整句离线转换（与 SpeculativeStreamingFrontend 共享同一套规则）。"""
@@ -585,6 +1254,20 @@ class LexiconPhonemeFrontend:
         lids = [t[1] for t in buf]
         bids = [t[2] for t in buf]
         return pids, lids, bids
+
+
+def _split_camel(raw: str) -> List[str]:
+    """按大小写边界切分：ChatGPT -> [Chat, GPT]；HTTPServer -> [HTTP, Server]；iPhone -> [i, Phone]。"""
+    parts, cur = [], raw[0]
+    for i in range(1, len(raw)):
+        c = raw[i]
+        if c.isupper() and (not raw[i - 1].isupper() or (i + 1 < len(raw) and raw[i + 1].islower())):
+            parts.append(cur)
+            cur = c
+        else:
+            cur += c
+    parts.append(cur)
+    return parts
 
 
 class SpeculativeStreamingFrontend:
@@ -608,6 +1291,7 @@ class SpeculativeStreamingFrontend:
         self.seen_zh = False
         self.seen_en = False
         self.pending_hash = False
+        self.num_prefix = ""  # 数字前挂起的符号（- + ± ￥ $ € £），下一个字符不是数字则丢弃
 
         self.active_mode = None  # None | "zh" | "en" | "num"
         self.zh_first_bound = 4
@@ -618,18 +1302,23 @@ class SpeculativeStreamingFrontend:
         self.en_word = ""
         self.en_ph_start = 0
         self.en_emitted: List[Tuple[int, int, int]] = []
+        self.en_spell = False
+        self.en_dot_space = False  # 带句点的缩写之后已经跨过空格
 
         self.num_first_bound = 4
         self.num_is_zh = True
-        self.num_str = ""
-        self.num_has_percent = False
+        self.num_no_liang = False
+        self.num_raw = ""  # 数字表达式原文（前缀 + 数字/分隔符 + 已并入后缀）
+        self.num_tail = ""  # 正试探的尾部字符（英文后缀前缀或中文量词前缀）
         self.num_ph_start = 0
         self.num_emitted: List[Tuple[int, int, int]] = []
+        self.prev_was_number = False
 
         self.speculative_emits = 0
         self.patches_emitted = 0
         self.patches_clipped = 0
 
+    # ---- 发射 / 补丁 ----
     def _ensure_bos(self, updates: list):
         if not self.bos_emitted:
             self.bos_emitted = True
@@ -644,13 +1333,7 @@ class SpeculativeStreamingFrontend:
             updates.append(("append", list(toks)))
         self.total_emitted += len(toks)
 
-    def _emit_tail_reconcile(
-        self,
-        base_global_idx: int,
-        old_tail: List[Tuple[int, int, int]],
-        new_tail: List[Tuple[int, int, int]],
-        updates: list,
-    ):
+    def _emit_tail_reconcile(self, base_global_idx, old_tail, new_tail, updates):
         lcp = 0
         min_len = min(len(old_tail), len(new_tail))
         while lcp < min_len and old_tail[lcp] == new_tail[lcp]:
@@ -665,6 +1348,7 @@ class SpeculativeStreamingFrontend:
         self.total_emitted = diff_global + (len(new_tail) - lcp)
         self.patches_emitted += 1
 
+    # ---- 中文 ----
     def _reconcile_zh(self, committed_count: int, updates: list):
         if not self.zh_chars:
             return
@@ -724,10 +1408,25 @@ class SpeculativeStreamingFrontend:
         self._emit_tail_reconcile(freeze_ph_start, old_tail, new_tail, updates)
         self.zh_units = new_units
 
-    def _reconcile_en(self, committed_count: int, updates: list):
+    # ---- 英文 ----
+    def _reconcile_en(
+        self, committed_count: int, updates: list, final: bool = False, next_is_break: bool = False, next_char: str = ""
+    ):
         if not self.en_word:
             return
-        new_toks = self.fe.en_word_to_tokens(self.en_word, first_bound=self.en_first_bound)
+        word = self.en_word
+        dotted = word.endswith(".")
+        core = word.rstrip(".").lower()
+        plain_word = False
+        if final and dotted and core in _EN_ABBREV_NEEDS_NUMBER and not _is_digit(next_char):
+            word = word.rstrip(".")  # "no." 后面不是数字：按普通词处理，句点单独输出
+            plain_word = True
+        # 首字母缩写（J. K. Rowling）与短缩写（St. Louis）后面直接跟大写词时，句点属于缩写而非句末
+        initial_like = dotted and not plain_word and len(core) <= 2 and bool(next_char) and next_char.isupper()
+        trailing = final and next_is_break and dotted and (plain_word or (core not in _EN_ABBREV and not initial_like))
+        new_toks = self.fe.en_word_to_tokens(
+            word, first_bound=self.en_first_bound, final=final, trailing_period=trailing, spell=self.en_spell
+        )
         if not self.en_emitted:
             self.en_ph_start = self.total_emitted
             self._emit_append(new_toks, updates)
@@ -741,20 +1440,58 @@ class SpeculativeStreamingFrontend:
         self._emit_tail_reconcile(self.en_ph_start, self.en_emitted, new_toks, updates)
         self.en_emitted = new_toks
 
-    def _reconcile_number(self, committed_count: int, updates: list):
-        if not self.num_str:
-            return
-        new_toks: List[Tuple[int, int, int]] = []
-        if self.num_is_zh:
-            zh_num = self.fe.normalize_zh_number(self.num_str, self.num_has_percent)
-            for u in self.fe.zh_span_to_units(zh_num, first_bound=self.num_first_bound):
-                new_toks.extend(u.tokens)
-        else:
-            en_num = self.fe.normalize_en_number(self.num_str, self.num_has_percent)
-            b = self.num_first_bound
-            for w in en_num.split():
-                new_toks.extend(self.fe.en_word_to_tokens(w, first_bound=b))
-                b = 2
+    def _en_can_take_dot(self) -> bool:
+        """当前英文词能否把紧随的 '.' 并入（缩写 mr. / 首字母缩写 u.s.）。"""
+        w = self.en_word.lower()
+        if not w:
+            return False
+        if "." not in w:
+            if len(w) == 1 and w.isalpha():
+                return True
+            if len(w) == 2 and w.isalpha() and self.en_word[:1].isupper():  # St. / Mt.（首字母大写的短缩写）
+                return True
+            return w in _EN_ABBREV and w not in _EN_ABBREV_DOTTED
+        if w.endswith("."):
+            return False
+        last = w.rsplit(".", 1)[-1]
+        return (len(last) == 1 and last.isalpha()) or last in _EN_ABBREV \
+            or (last in _EN_INITIALISM_PARTS and self.en_word.rsplit(".", 1)[-1][:1].isupper())
+
+    # ---- 数字 ----
+    def _num_unit(self) -> str:
+        return self.num_tail if (self.num_is_zh and self.num_tail in _ZH_NUM_UNIT_SET) else ""
+
+    def _num_digit_body(self) -> str:
+        return re.sub(r"[^\d]", "", self.num_raw)
+
+    def _num_suffix_ok(self, cand: str) -> Tuple[bool, bool]:
+        """字母后缀试探：返回 (是否合法前缀, 是否已是完整后缀)。"""
+        raw = self.num_raw
+        if raw.endswith("°"):
+            return cand in ("c", "f"), cand in ("c", "f")
+        if not raw or not _is_digit(raw[-1]):
+            return False, False
+        if cand in ("n", "nd", "r", "rd", "t", "th"):
+            return True, cand in ("nd", "rd", "th")
+        if cand in ("s", "st"):
+            return True, cand == "st"  # "s" 可能是 "st" 的前缀，留到定稿再按年代处理
+        if not self.num_is_zh and cand in ("a", "am", "p", "pm"):
+            digits = self._num_digit_body()
+            ok = (":" in raw) or (raw == digits and len(digits) <= 2 and int(digits) <= 12)
+            return ok, ok and cand in ("am", "pm")
+        return False, False
+
+    def _reconcile_number(
+        self, committed_count: int, updates: list, final: bool = False, next_letter: str = "", unit: Optional[str] = None
+    ):
+        if not self.num_raw or not final:
+            return  # 数字在结束前不发射：推测读法一旦被提交就无法再修正（手机号 / 日期等）
+        if unit is None:
+            unit = self._num_unit()
+        new_toks = self.fe.number_tokens(
+            self.num_raw, self.num_is_zh, final=final, next_letter=next_letter, zh_unit=unit,
+            no_liang=self.num_no_liang, first_bound=self.num_first_bound,
+        )
         if not self.num_emitted:
             self.num_ph_start = self.total_emitted
             self._emit_append(new_toks, updates)
@@ -768,23 +1505,221 @@ class SpeculativeStreamingFrontend:
         self._emit_tail_reconcile(self.num_ph_start, self.num_emitted, new_toks, updates)
         self.num_emitted = new_toks
 
-    def _finalize_active(self, committed_count: int = 0, updates: Optional[list] = None):
+    def _num_finalize(self, committed_count: int, updates: list, next_letter: str = ""):
+        unit = self._num_unit()
+        digits = self._num_digit_body()
+        if self.num_tail == "s" and not self.num_is_zh and self.num_raw and _is_digit(self.num_raw[-1]) \
+                and len(digits) in (2, 4) and not next_letter:
+            self.num_raw += "s"  # 90s / 1990s：年代后缀在数字结束时并入
+            self.num_tail = ""
+        if self.num_raw:
+            self._reconcile_number(committed_count, updates, final=True, next_letter=next_letter, unit=unit)
+        self.num_raw = ""
+        self.num_tail = ""
+        self.num_emitted = []
+        self.pending_bound = 2
+        self.active_mode = None
+        self.prev_was_number = True
+
+    def _num_body_open(self) -> bool:
+        """数字主体末尾是否为数字（可接 % / 温度 / 字母后缀 / 分隔符）。"""
+        return bool(self.num_raw) and _is_digit(self.num_raw[-1])
+
+    def _num_can_extend(self) -> bool:
+        """是否还能接数字（末尾是数字，或 "3." / "12:" 这样悬挂着的分隔符）。"""
+        return bool(self.num_raw) and (_is_digit(self.num_raw[-1]) or self.num_raw[-1] in _EN_NUM_SEPARATORS)
+
+    def _num_feed(self, ch: str, committed_count: int, updates: list, work: list):
+        """数字模式下处理一个字符；需要结束数字时把当前字符（及试探失败的尾部）塞回 work 重新处理。"""
+        if _is_digit(ch):
+            if self.num_tail or not self._num_can_extend():
+                tail, self.num_tail = self.num_tail, ""
+                self._num_finalize(committed_count, updates)
+                work[:0] = list(tail) + [ch]
+                return
+            self.num_raw += ch
+            self._reconcile_number(committed_count, updates)
+            return
+        if ch in _EN_NUM_SEPARATORS:
+            if self.num_tail or not self._num_body_open():
+                tail, self.num_tail = self.num_tail, ""
+                self._num_finalize(committed_count, updates)
+                work[:0] = list(tail) + [ch]
+                return
+            self.num_raw += ch
+            self._reconcile_number(committed_count, updates)
+            return
+        if ch == "%":
+            if self.num_tail or not self._num_body_open():
+                tail, self.num_tail = self.num_tail, ""
+                self._num_finalize(committed_count, updates)
+                work[:0] = list(tail) + [ch]
+                return
+            self.num_raw += "%"
+            self._reconcile_number(committed_count, updates)
+            self._num_finalize(committed_count, updates)
+            return
+        if ch in _TEMP_SUFFIX:
+            if self.num_tail or not self._num_body_open():
+                tail, self.num_tail = self.num_tail, ""
+                self._num_finalize(committed_count, updates)
+                work[:0] = list(tail) + [ch]
+                return
+            self.num_raw += _TEMP_SUFFIX[ch]
+            self._reconcile_number(committed_count, updates)
+            if ch != "°":
+                self._num_finalize(committed_count, updates)
+            return
+        if _is_alpha(ch):
+            ok, complete = self._num_suffix_ok((self.num_tail + ch).lower())
+            if ok:
+                self.num_tail += ch
+                if complete:
+                    self.num_raw += self.num_tail.lower()
+                    self.num_tail = ""
+                self._reconcile_number(committed_count, updates)
+                return
+            tail, self.num_tail = self.num_tail, ""
+            self._num_finalize(committed_count, updates, next_letter=ch.lower())
+            work[:0] = list(tail) + [ch]
+            return
+        if _is_cjk(ch) and self.num_is_zh:
+            cand = self.num_tail + ch
+            if cand in _ZH_UNIT_PREFIXES:
+                self.num_tail = cand
+                self._reconcile_number(committed_count, updates)
+                return
+            tail, self.num_tail = self.num_tail, ""
+            self._num_finalize(committed_count, updates)
+            work[:0] = (list(tail) if tail not in _ZH_NUM_UNIT_SET else []) + [ch]
+            return
+        tail, self.num_tail = self.num_tail, ""
+        self._num_finalize(committed_count, updates)
+        work[:0] = list(tail) + [ch]
+
+    # ---- 状态切换 ----
+    def _finalize_active(self, committed_count: int, updates: list, next_is_break: bool = False, next_char: str = ""):
         if self.active_mode == "zh":
             self.zh_chars.clear()
             self.zh_units.clear()
             self.pending_bound = 2
         elif self.active_mode == "en":
-            if updates is not None and self.en_word and not self.en_emitted:
-                self._reconcile_en(committed_count, updates)
+            self._reconcile_en(committed_count, updates, final=True, next_is_break=next_is_break, next_char=next_char)
             self.en_word = ""
             self.en_emitted = []
             self.pending_bound = 2
         elif self.active_mode == "num":
-            self.num_str = ""
-            self.num_has_percent = False
-            self.num_emitted = []
-            self.pending_bound = 2
+            self._num_finalize(committed_count, updates)
         self.active_mode = None
+
+    def _start_en(self, ch: str, committed_count: int, updates: list):
+        self._finalize_active(committed_count, updates, next_is_break=ch in "'.-")
+        self.active_mode = "en"
+        self.en_first_bound = self.pending_bound
+        self.en_word = ""
+        self.en_emitted = []
+        self.en_dot_space = False
+        self.en_spell = self.prev_was_number  # 紧跟数字的 am / pm 按字母读
+
+    def _process(self, ch: str, nxt: str, committed_count: int, updates: list, work: list):
+        if self.num_prefix and not _is_digit(ch) and ch not in _NUM_PREFIX_CHARS:
+            self.num_prefix = ""
+
+        # 标贝韵律标记 #1..#4
+        if self.pending_hash:
+            self.pending_hash = False
+            if ch in "1234":
+                self._finalize_active(committed_count, updates)
+                if ch != "4":
+                    self.pending_bound = max(self.pending_bound, 2 + (ord(ch) - ord("1")))
+                return
+        if ch == "#":
+            self.pending_hash = True
+            return
+
+        if self.active_mode == "num":
+            self._num_feed(ch, committed_count, updates, work)
+            return
+
+        if _is_cjk(ch):
+            self.seen_zh = True
+            if self.active_mode is not None and self.active_mode != "zh":
+                self._finalize_active(committed_count, updates)
+            if self.active_mode != "zh":
+                self.active_mode = "zh"
+                self.zh_first_bound = self.pending_bound
+                self.zh_chars.clear()
+                self.zh_units.clear()
+            self.zh_chars.append(ch)
+            self.prev_was_number = False
+            if not _is_cjk(nxt):
+                self._reconcile_zh(committed_count, updates)
+            return
+
+        if _is_digit(ch):
+            prev_cjk = self.zh_chars[-1] if (self.active_mode == "zh" and self.zh_chars) else ""
+            self._finalize_active(committed_count, updates, next_char=ch)
+            self.active_mode = "num"
+            self.num_first_bound = self.pending_bound
+            lang = self.default_lang
+            if lang == "zh":
+                self.num_is_zh = True
+            elif lang == "en":
+                self.num_is_zh = False
+            else:
+                self.num_is_zh = self.seen_zh or (not self.seen_en)
+            self.num_no_liang = prev_cjk in ("第", "初")
+            self.num_raw = self.num_prefix + ch
+            self.num_prefix = ""
+            self.num_tail = ""
+            self.num_emitted = []
+            self._reconcile_number(committed_count, updates)
+            return
+
+        if ch in _NUM_PREFIX_CHARS and not (self.active_mode == "en" and ch == "-"):
+            self._finalize_active(committed_count, updates)
+            if len(self.num_prefix) < 2:
+                self.num_prefix += ch
+            return
+
+        if _is_alpha(ch) or (self.active_mode == "en" and ch in ("'", "-")) \
+                or (self.active_mode == "en" and ch == "." and self._en_can_take_dot()):
+            self.seen_en = True
+            if self.active_mode != "en":
+                self._start_en(ch, committed_count, updates)
+            elif self.en_dot_space or ("." in self.en_word and self.en_word.endswith(".")):
+                # 已完成的缩写（mr.）或跨过空格的首字母缩写（J. K.）后跟字母：结束缩写，另起一个词
+                core = self.en_word.rstrip(".").lower()
+                if self.en_dot_space or core in _EN_ABBREV:
+                    self._finalize_active(
+                        committed_count, updates, next_is_break=self.en_dot_space, next_char=ch
+                    )
+                    self._start_en(ch, committed_count, updates)
+            self.en_word += ch
+            self.prev_was_number = False
+            # 只有已经看到词的结束符才发射；分块边界（nxt 为空）处词可能还没写完，不推测
+            word_cont = _is_alpha(nxt) or nxt in ("'", "-") or (nxt == "." and self._en_can_take_dot())
+            if nxt and not word_cont:
+                self._reconcile_en(committed_count, updates)
+            return
+
+        if ch in _PUNC_SET:
+            self._finalize_active(committed_count, updates, next_is_break=True, next_char=ch)
+            pid = self.fe.tok2id.get(ch, self.fe.unk_id)
+            if pid != self.fe.unk_id:
+                self._emit_append([(pid, 0, 0)], updates)
+            self.pending_bound = 4
+            self.prev_was_number = False
+            return
+
+        if self.active_mode == "en":
+            if ch == " " and "." in self.en_word:
+                self.en_dot_space = True  # "no. 5" / "J. K. Rowling"：等下一个非空格字符再定稿
+                return
+            # 只用当前字符做判断（不能用 nxt），保证逐字 / 整句结果一致
+            self._finalize_active(committed_count, updates, next_is_break=True, next_char=ch)
+        elif self.active_mode == "zh" and self.zh_chars:
+            self._reconcile_zh(committed_count, updates)
 
     def push_text(self, chunk: str, committed_count: int = 0) -> list:
         updates: list = []
@@ -792,99 +1727,14 @@ class SpeculativeStreamingFrontend:
             return updates
         self._ensure_bos(updates)
 
-        if not self.seen_zh and not self.seen_en:
-            if any(_is_cjk(c) for c in chunk):
-                self.seen_zh = True
-
         n = len(chunk)
         for i, raw_ch in enumerate(chunk):
-            ch = _normalize_char(raw_ch)
-            if self.pending_hash:
-                self.pending_hash = False
-                if ch in "1234":
-                    self._finalize_active(committed_count, updates)
-                    if ch != "4":
-                        self.pending_bound = max(self.pending_bound, 2 + (ord(ch) - ord("1")))
-                    continue
-            if ch == "#":
-                self.pending_hash = True
-                continue
-
-            if _is_cjk(ch):
-                self.seen_zh = True
-                if self.active_mode is not None and self.active_mode != "zh":
-                    self._finalize_active(committed_count, updates)
-                if self.active_mode != "zh":
-                    self.active_mode = "zh"
-                    self.zh_first_bound = self.pending_bound
-                    self.zh_chars.clear()
-                    self.zh_units.clear()
-                self.zh_chars.append(ch)
-                nxt_cjk = (i + 1 < n) and _is_cjk(_normalize_char(chunk[i + 1]))
-                if not nxt_cjk:
-                    self._reconcile_zh(committed_count, updates)
-                continue
-
-            if "0" <= ch <= "9":
-                if self.active_mode != "num":
-                    self._finalize_active(committed_count, updates)
-                    self.active_mode = "num"
-                    self.num_first_bound = self.pending_bound
-                    if self.default_lang == "en" and not self.seen_zh:
-                        self.num_is_zh = False
-                    else:
-                        self.num_is_zh = self.seen_zh or (not self.seen_en)
-                    self.num_str = ""
-                    self.num_has_percent = False
-                    self.num_emitted = []
-                self.num_str += ch
-                nxt_cont = False
-                if i + 1 < n:
-                    nxt = _normalize_char(chunk[i + 1])
-                    if ("0" <= nxt <= "9") or nxt == "%" or (nxt == "." and "." not in self.num_str):
-                        nxt_cont = True
-                if not nxt_cont:
-                    self._reconcile_number(committed_count, updates)
-                continue
-
-            if self.active_mode == "num":
-                if ch == "%" and not self.num_has_percent:
-                    self.num_has_percent = True
-                    self._reconcile_number(committed_count, updates)
-                    self._finalize_active(committed_count, updates)
-                    continue
-                if ch == "." and "." not in self.num_str:
-                    if i + 1 < n and "0" <= _normalize_char(chunk[i + 1]) <= "9":
-                        self.num_str += "."
-                        continue
-                self._finalize_active(committed_count, updates)
-
-            if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or (self.active_mode == "en" and ch in ("'", "-")):
-                self.seen_en = True
-                if self.active_mode != "en":
-                    self._finalize_active(committed_count, updates)
-                    self.active_mode = "en"
-                    self.en_first_bound = self.pending_bound
-                    self.en_word = ""
-                    self.en_emitted = []
-                self.en_word += ch
-                if i + 1 < n:
-                    nxt = _normalize_char(chunk[i + 1])
-                    if not (("a" <= nxt <= "z") or ("A" <= nxt <= "Z") or nxt in ("'", "-")):
-                        self._reconcile_en(committed_count, updates)
-                continue
-
-            if ch in _PUNC_SET:
-                self._finalize_active(committed_count, updates)
-                pid = self.fe.tok2id.get(ch, self.fe.unk_id)
-                if pid != self.fe.unk_id:
-                    self._emit_append([(pid, 0, 0)], updates)
-                self.pending_bound = 4
-                continue
-
-            if self.active_mode in ("en", "num"):
-                self._finalize_active(committed_count, updates)
-
+            work = [raw_ch]
+            while work:
+                ch = _normalize_char(work.pop(0))
+                nxt_raw = work[0] if work else (chunk[i + 1] if i + 1 < n else "")
+                nxt = _normalize_char(nxt_raw) if nxt_raw else ""
+                self._process(ch, nxt, committed_count, updates, work)
         return updates
 
     def finish(self, committed_count: int = 0) -> list:
@@ -892,13 +1742,14 @@ class SpeculativeStreamingFrontend:
         if self.finished:
             return updates
         self._ensure_bos(updates)
+        self.num_prefix = ""
         if self.active_mode == "zh" and self.zh_chars:
             self._reconcile_zh(committed_count, updates)
-        elif self.active_mode == "en" and self.en_word:
-            self._reconcile_en(committed_count, updates)
-        elif self.active_mode == "num" and self.num_str:
-            self._reconcile_number(committed_count, updates)
-        self._finalize_active(committed_count, updates)
+        elif self.active_mode == "en":
+            self._reconcile_en(committed_count, updates, final=True, next_is_break=True, next_char="")
+        elif self.active_mode == "num":
+            self._num_finalize(committed_count, updates)
+        self._finalize_active(committed_count, updates, next_is_break=True)
         self._emit_append([(self.fe.eos_id, 0, 0)], updates)
         self.finished = True
         return updates

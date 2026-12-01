@@ -6,13 +6,15 @@ AetherTTS 原生 C ABI Python 绑定（仅依赖 Python 标准库 ctypes）。
 直接通过 libaethertts_c_api (.so / .dylib / .dll) 调用 C++17 流式引擎，
 支持零延迟推测式流式文本推入 (push_text) 与未提交前瞻音素补丁 (patch_phonemes)。
 """
+import array
 import ctypes
+import json
 import os
 import platform
 import struct
 import wave
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 
 def _default_lib_names() -> List[str]:
@@ -181,6 +183,20 @@ def _bind_lib(lib: ctypes.CDLL):
     lib.AetherTtsLastError.argtypes = []
     lib.AetherTtsLastError.restype = ctypes.c_char_p
 
+    if hasattr(lib, "AetherTtsTextToPhonemes"):  # 仅前端：文本 -> 音素（需 a10 之后的原生库）
+        lib.AetherTtsTextToPhonemes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.AetherTtsTextToPhonemes.restype = ctypes.c_int32
+    if hasattr(lib, "AetherTtsGetLanguage"):
+        lib.AetherTtsGetLanguage.argtypes = [ctypes.c_void_p]
+        lib.AetherTtsGetLanguage.restype = ctypes.c_char_p
+
 
 class NativeAetherStream:
     """双向流式会话：支持逐字/逐 token 推入文本并实时回调 float32 音频分片。"""
@@ -209,17 +225,31 @@ class NativeAetherStream:
     def reset(self, speed: float = 1.0):
         self._lib.AetherTtsStreamReset(self._handle, ctypes.c_float(speed))
 
-    def _wrap_cb(self, on_chunk: Optional[Callable[[List[float], bool], Optional[bool]]]):
+    def _wrap_cb(
+        self,
+        on_chunk: Optional[Callable[[List[float], bool], Optional[bool]]] = None,
+        on_chunk_bytes: Optional[Callable[[bytes, bool], Optional[bool]]] = None,
+    ):
+        """把 C 回调包成 Python 回调。on_chunk_bytes 收到 float32 小端裸数据（零拷贝，服务端用 numpy 直接转），
+        返回 False 表示取消合成；两者都为空时按 List[float] 收集到 chunks。"""
         chunks: List[List[float]] = []
 
         @_AUDIO_CB_TYPE
         def _c_cb(samples_ptr, n_samples, is_final, _ud):
-            vals = [samples_ptr[i] for i in range(n_samples)] if (samples_ptr and n_samples > 0) else []
-            if on_chunk is not None:
-                res = on_chunk(vals, bool(is_final))
+            if on_chunk_bytes is not None:
+                data = ctypes.string_at(samples_ptr, n_samples * 4) if (samples_ptr and n_samples > 0) else b""
+                res = on_chunk_bytes(data, bool(is_final))
                 return 0 if res is False else 1
-            if vals:
-                chunks.append(vals)
+            if samples_ptr and n_samples > 0:
+                vals = array.array("f")
+                vals.frombytes(ctypes.string_at(samples_ptr, n_samples * 4))
+                if on_chunk is not None:
+                    res = on_chunk(vals.tolist(), bool(is_final))
+                    return 0 if res is False else 1
+                chunks.append(vals.tolist())
+            elif on_chunk is not None:
+                res = on_chunk([], bool(is_final))
+                return 0 if res is False else 1
             return 1
 
         return _c_cb, chunks
@@ -228,8 +258,9 @@ class NativeAetherStream:
         self,
         text: str,
         on_chunk: Optional[Callable[[List[float], bool], Optional[bool]]] = None,
+        on_chunk_bytes: Optional[Callable[[bytes, bool], Optional[bool]]] = None,
     ) -> List[List[float]]:
-        c_cb, chunks = self._wrap_cb(on_chunk)
+        c_cb, chunks = self._wrap_cb(on_chunk, on_chunk_bytes)
         rc = self._lib.AetherTtsStreamPushText(self._handle, text.encode("utf-8"), c_cb, None)
         if rc != 0:
             raise RuntimeError(self._engine._last_error() or "AetherTtsStreamPushText failed")
@@ -238,8 +269,9 @@ class NativeAetherStream:
     def finish(
         self,
         on_chunk: Optional[Callable[[List[float], bool], Optional[bool]]] = None,
+        on_chunk_bytes: Optional[Callable[[bytes, bool], Optional[bool]]] = None,
     ) -> List[List[float]]:
-        c_cb, chunks = self._wrap_cb(on_chunk)
+        c_cb, chunks = self._wrap_cb(on_chunk, on_chunk_bytes)
         rc = self._lib.AetherTtsStreamFinish(self._handle, c_cb, None)
         if rc != 0:
             raise RuntimeError(self._engine._last_error() or "AetherTtsStreamFinish failed")
@@ -334,6 +366,62 @@ class NativeAetherEngine:
             self.quantization_scheme = raw_q.decode("utf-8", errors="replace") if raw_q else "fp32"
         else:
             self.quantization_scheme = "int8" if use_int8 else "fp32"
+        meta_path = Path(self._model_dir_b.decode("utf-8")) / "onnx_meta.json"
+        self.meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        self.vocab = list(self.meta.get("vocab") or [])
+        if hasattr(self._lib, "AetherTtsGetLanguage"):
+            raw_lang = self._lib.AetherTtsGetLanguage(self._handle)
+            self.language = raw_lang.decode("utf-8", errors="replace") if raw_lang else "bilingual"
+        else:
+            self.language = str(self.meta.get("language") or "bilingual")
+
+    def text_to_tokens(self, text: str) -> List[Tuple[int, int, int]]:
+        """原生 C++ 前端：文本 -> [(phoneme_id, lang_id, boundary_id), ...]（含 <bos>/<eos>，不跑模型）。"""
+        if not hasattr(self._lib, "AetherTtsTextToPhonemes"):
+            raise RuntimeError("当前 libaethertts_c_api 不含 AetherTtsTextToPhonemes，请重新编译 cpp/")
+        cap = max(16, len(text.encode("utf-8")) * 8 + 2)
+        p = (ctypes.c_int64 * cap)()
+        l = (ctypes.c_int64 * cap)()
+        b = (ctypes.c_int64 * cap)()
+        n = self._lib.AetherTtsTextToPhonemes(self._handle, text.encode("utf-8"), cap, p, l, b)
+        if n < 0:
+            raise RuntimeError(self._last_error() or "AetherTtsTextToPhonemes failed")
+        if n > cap:
+            p = (ctypes.c_int64 * n)()
+            l = (ctypes.c_int64 * n)()
+            b = (ctypes.c_int64 * n)()
+            n = self._lib.AetherTtsTextToPhonemes(self._handle, text.encode("utf-8"), n, p, l, b)
+        return [(p[i], l[i], b[i]) for i in range(n)]
+
+    def iter_stream(self, text: str, speed: float = 1.0, push_chars: int = 1) -> Iterator[bytes]:
+        """纯流式生成器：按 push_chars 个字符一组推入文本，边合成边产出 float32 小端裸音频块。
+
+        生成器被关闭（客户端断开）时流随之销毁，C++ 侧不再继续推理。
+        """
+        with self.create_stream(speed=speed) as st:
+            queue: List[bytes] = []
+            state = {"cancel": False}
+
+            def _cb(data: bytes, _is_final: bool) -> bool:
+                if data:
+                    queue.append(data)
+                return not state["cancel"]
+
+            step = max(1, int(push_chars))
+            for i in range(0, len(text), step):
+                if state["cancel"]:
+                    return
+                try:
+                    st.push_text(text[i : i + step], on_chunk_bytes=_cb)
+                except RuntimeError:
+                    if state["cancel"]:
+                        return
+                    raise
+                while queue:
+                    yield queue.pop(0)
+            st.finish(on_chunk_bytes=_cb)
+            while queue:
+                yield queue.pop(0)
 
     def _last_error(self) -> str:
         raw = self._lib.AetherTtsLastError()
@@ -364,7 +452,24 @@ class NativeAetherEngine:
             raise RuntimeError(self._last_error() or "AetherTtsSynthesize failed")
         try:
             a = audio_ptr.contents
-            return [a.samples[i] for i in range(a.n_samples)] if (a.samples and a.n_samples > 0) else []
+            if not a.samples or a.n_samples <= 0:
+                return []
+            vals = array.array("f")
+            vals.frombytes(ctypes.string_at(a.samples, a.n_samples * 4))
+            return vals.tolist()
+        finally:
+            self._lib.AetherTtsDestroyAudio(audio_ptr)
+
+    def synthesize_bytes(self, text: str, speed: float = 1.0) -> bytes:
+        """同 synthesize，但直接返回 float32 小端裸数据（服务端用 numpy.frombuffer 零拷贝转换）。"""
+        audio_ptr = self._lib.AetherTtsSynthesize(
+            self._handle, text.encode("utf-8"), ctypes.c_float(speed)
+        )
+        if not audio_ptr:
+            raise RuntimeError(self._last_error() or "AetherTtsSynthesize failed")
+        try:
+            a = audio_ptr.contents
+            return ctypes.string_at(a.samples, a.n_samples * 4) if (a.samples and a.n_samples > 0) else b""
         finally:
             self._lib.AetherTtsDestroyAudio(audio_ptr)
 

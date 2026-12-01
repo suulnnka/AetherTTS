@@ -328,7 +328,7 @@ def _teacher_acoustic_targets(
     bids: torch.Tensor,
     t_lens: torch.Tensor,
 ) -> Dict[str, torch.Tensor]:
-    B, T_max = pids.shape
+    _, T_max = pids.shape
     text_mask = torch.arange(T_max, device=pids.device)[None, :] < t_lens[:, None]
     h_txt = teacher.encode_text(pids, lids, text_mask, boundary_ids=bids)
     log_dur = teacher.dur_predictor(h_txt)

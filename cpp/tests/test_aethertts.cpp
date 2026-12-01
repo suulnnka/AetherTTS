@@ -265,6 +265,174 @@ void TestZeroDelaySpeculativePatching(const ModelMeta& meta,
   std::cout << "  [PASS] Verified immediate speculative emit of '行' and live patch on '长' -> hang2 zhang3\n";
 }
 
+std::vector<PhonemeToken> StreamedInChunks(const LexiconFrontend& fe,
+                                           const std::string& utf8_text,
+                                           int chunk_chars,  // <=0: 随机 1~5 字
+                                           int64_t* out_clipped) {
+  // 与 scripts/test_frontend.py 相同的下游 C+L 前瞻缓冲模拟
+  SpeculativeStreamingFrontend sfe(fe);
+  std::vector<PhonemeToken> committed, pending;
+  auto apply = [&](const std::vector<PhonemeUpdate>& ups, bool is_final) {
+    for (const auto& u : ups) {
+      if (!u.is_patch) {
+        pending.insert(pending.end(), u.tokens.begin(), u.tokens.end());
+      } else {
+        int64_t c_cnt = static_cast<int64_t>(committed.size());
+        int64_t from = u.from_global_idx;
+        int64_t skip = 0;
+        if (from < c_cnt) { skip = c_cnt - from; from = c_cnt; }
+        size_t local = static_cast<size_t>(from - c_cnt);
+        if (local <= pending.size()) pending.resize(local);
+        if (skip < static_cast<int64_t>(u.tokens.size())) {
+          pending.insert(pending.end(), u.tokens.begin() + skip, u.tokens.end());
+        }
+      }
+      while (static_cast<int64_t>(pending.size()) >= 12) {
+        committed.insert(committed.end(), pending.begin(), pending.begin() + 4);
+        pending.erase(pending.begin(), pending.begin() + 4);
+      }
+    }
+    if (is_final) {
+      committed.insert(committed.end(), pending.begin(), pending.end());
+      pending.clear();
+    }
+  };
+  auto cps = LexiconFrontend::DecodeUtf8(utf8_text);
+  uint32_t rng = 12345u;
+  size_t i = 0;
+  while (i < cps.size()) {
+    size_t n = chunk_chars > 0 ? static_cast<size_t>(chunk_chars) : (rng = rng * 1103515245u + 12345u, (rng >> 16) % 5 + 1);
+    std::string piece;
+    for (size_t k = i; k < std::min(cps.size(), i + n); ++k) piece += LexiconFrontend::EncodeUtf8Char(cps[k]);
+    apply(sfe.PushText(piece, static_cast<int64_t>(committed.size())), false);
+    i += n;
+  }
+  apply(sfe.Finish(static_cast<int64_t>(committed.size())), true);
+  if (out_clipped) *out_clipped = sfe.patches_clipped();
+  return committed;
+}
+
+void TestNumberNormalization(const ModelMeta& meta, const LexiconFrontend& fe) {
+  std::cout << "[Test 1b] Number / time / date normalization (lang=" << meta.language << ")...\n";
+  auto eq = [&](const std::string& raw, bool zh, const std::string& expect, const std::string& unit = "") {
+    const std::string got = fe.NormalizeNumberText(raw, zh, true, unit);
+    if (got != expect) {
+      std::cerr << "  number '" << raw << "' -> '" << got << "' (expected '" << expect << "')\n";
+      CHECK(got == expect);
+    }
+  };
+  if (fe.default_lang() != "en") {
+    eq("12345", true, "一万二千三百四十五");
+    eq("10001", true, "一万零一");
+    eq("100000", true, "十万");
+    eq("2026", true, "二零二六年", "年");
+    eq("2", true, "两个", "个");
+    eq("2", true, "二月", "月");
+    eq("1203", true, "一二零三室", "室");
+    eq("13800138000", true, "一三八零零一三八零零零");
+    eq("12:30", true, "十二点三十分");
+    eq("9:05", true, "九点零五分");
+    eq("2026-11-30", true, "二零二六年十一月三十日");
+    eq("3-5", true, "三到五");
+    eq("3:1", true, "三比一");
+    eq("3/4", true, "四分之三");
+    eq("-5°c", true, "负五摄氏度");
+    eq("￥100", true, "一百元");
+    eq("50%", true, "百分之五十");
+    eq("3rd", true, "第三");
+  } else {
+    eq("1234567", false, "one million two hundred thirty four thousand five hundred sixty seven");
+    eq("2026", false, "twenty twenty six");
+    eq("1990", false, "nineteen ninety");
+    eq("3rd", false, "third");
+    eq("22nd", false, "twenty second");
+    eq("1990s", false, "nineteen nineties");
+    eq("12:30", false, "twelve thirty");
+    eq("9:00", false, "nine o'clock");
+    eq("9:30pm", false, "nine thirty p m");
+    eq("2026-11-30", false, "november thirtieth twenty twenty six");
+    eq("3/4", false, "three quarters");
+    eq("-5°c", false, "minus five degrees celsius");
+    eq("$9.99", false, "nine dollars ninety nine cents");
+    eq("13800138000", false, "one three eight zero zero one three eight zero zero zero");
+    eq("1080", false, "ten eighty");  // 1000–2999 的 4 位数按年份式读法
+  }
+  std::cout << "  [PASS] number readings verified\n";
+}
+
+void TestStreamingParitySentences(const ModelMeta& meta, const LexiconFrontend& fe) {
+  std::cout << "[Test 2c] New TN / English sentences: offline == char-by-char == random chunks...\n";
+  const bool is_en = fe.default_lang() == "en";
+  const std::vector<std::string> cases = is_en
+      ? std::vector<std::string>{
+            "Mr. Smith met Dr. Jones at 3:30 p.m. on Nov. 5th, 2026.",
+            "The U.S. economy grew about 2.5% in 2026, reaching $1,500,000,000.",
+            "ChatGPT, GitHub, iPhone, macOS, OpenAI and PowerPoint are tech terms.",
+            "NASA, FBI, CPU, USB and HTTP are acronyms; US, IT and AM are spelled out.",
+            "In the 1990s, the 90s, the 2000s and the 2020s things changed.",
+            "He was 3rd, she was 22nd, and I was 1st on 21st Street.",
+            "e.g. this means, i.e. that is, etc. etc. He said no. Then the no. 5 bus came.",
+            "J. K. Rowling wrote books. Robert B. Smith, Ph.D. St. Louis, Jan. 3rd.",
+            "x86, h264, mp3, b2b, iOS 18, iPhone15, Windows11, SQL and NoSQL.",
+            "Watch 1080p video on a 4K TV with an OLED display at 72°F.",
+        }
+      : std::vector<std::string>{
+            "现在是北京时间2026年12月1日上午9:30，气温-5℃，湿度50%。",
+            "会议改到下午3点半，持续1.5小时，共有12个人参加。",
+            "他住在1203室，电话是13800138000，邮编100000。",
+            "今天的涨幅达到了12.5%，约3,000元。",
+            "第3季度营收2.5亿元，同比增长15.6%。",
+            "温度在18-25度之间，比分是3:1，大约2/3的学生。",
+            "我在学Python 3.12版本，用了大约2小时30分钟。",
+            "视频分辨率是1080p，帧率60fps，iPhone 15 Pro Max售价9999元。",
+            "今天是2026/12/01，星期二，第1个和第2个，2号线，100号。",
+            "两点、两月、两年、两个月、两小时，2个和第2个。",
+        };
+  for (const auto& text : cases) {
+    auto offline = fe.TextToTokens(text);
+    int64_t clipped = 0;
+    auto streamed = StreamedInChunks(fe, text, 1, &clipped);
+    auto rand_chunks = StreamedInChunks(fe, text, 0, nullptr);
+    if (streamed != offline || rand_chunks != offline) {
+      std::cerr << "Mismatch on: " << text << "\n";
+      PrintTokens(meta, "offline ", offline);
+      PrintTokens(meta, "streamed", streamed);
+      PrintTokens(meta, "random  ", rand_chunks);
+      CHECK(streamed == offline && rand_chunks == offline);
+    }
+    CHECK(clipped == 0);
+    for (const auto& t : offline) CHECK(t.phoneme_id != fe.unk_id());
+  }
+  std::cout << "  [PASS] " << cases.size() << " sentences identical across all chunkings, no <unk>, clipped=0\n";
+}
+
+void TestCApiTextToPhonemes(const std::string& model_dir) {
+  std::cout << "[Test 3b] C ABI AetherTtsTextToPhonemes / AetherTtsGetLanguage...\n";
+  AetherTtsConfig cfg;
+  AetherTtsDefaultConfig(&cfg);
+  cfg.model_dir = model_dir.c_str();
+  AetherTtsEngine* engine = AetherTtsCreateEngine(&cfg);
+  CHECK(engine != nullptr);
+  const char* lang = AetherTtsGetLanguage(engine);
+  CHECK(lang != nullptr && std::string(lang).size() > 0);
+  const std::string text = (std::string(lang) == "en") ? "Mr. Smith met Dr. Jones at 3:30 p.m."
+                                                       : "现在是北京时间2026年12月1日上午9:30。";
+  const int32_t need = AetherTtsTextToPhonemes(engine, text.c_str(), 0, nullptr, nullptr, nullptr);
+  CHECK(need > 2);
+  std::vector<int64_t> p(need), l(need), b(need);
+  CHECK(AetherTtsTextToPhonemes(engine, text.c_str(), need, p.data(), l.data(), b.data()) == need);
+  auto meta = LoadModelMeta(model_dir + "/onnx_meta.json");
+  LexiconFrontend fe;
+  fe.Load(meta.vocab, model_dir + "/lexicon", meta.language);
+  const auto ref = fe.TextToTokens(text);
+  CHECK(static_cast<int32_t>(ref.size()) == need);
+  for (int32_t i = 0; i < need; ++i) {
+    CHECK(p[i] == ref[i].phoneme_id && l[i] == ref[i].lang_id && b[i] == ref[i].boundary_id);
+  }
+  std::cout << "  [PASS] language=" << lang << " | " << need << " tokens via C ABI == TextToTokens\n";
+  AetherTtsDestroyEngine(engine);
+}
+
 void TestEndToEndOnnxStreaming(const std::string& model_dir) {
   std::cout << "[Test 3] End-to-end C++ ONNX Runtime streaming & C ABI parity...\n";
 
@@ -274,13 +442,17 @@ void TestEndToEndOnnxStreaming(const std::string& model_dir) {
   cfg.use_int8 = 1;
   cfg.num_threads = 2;
 
+  auto meta0 = LoadModelMeta(model_dir + "/onnx_meta.json");
+  const bool is_en = meta0.language == "en";
+
   AetherTtsEngine* engine = AetherTtsCreateEngine(&cfg);
   CHECK(engine != nullptr);
   CHECK(AetherTtsGetSampleRate(engine) == 24000);
-  CHECK(AetherTtsGetChunkSize(engine) == 4);
-  CHECK(AetherTtsGetLookahead(engine) == 8);
+  CHECK(AetherTtsGetChunkSize(engine) == meta0.acoustic.chunk_size);
+  CHECK(AetherTtsGetLookahead(engine) == meta0.acoustic.lookahead);
 
-  const std::string text = "你好，请问今天北京银行的行长一会儿见吗？";
+  const std::string text = is_en ? "The quick brown fox jumps over the lazy dog."
+                                 : "你好，请问今天北京银行的行长一会儿见吗？";
 
   const char* q_scheme = AetherTtsGetQuantizationScheme(engine);
   CHECK(q_scheme != nullptr && std::string(q_scheme).size() > 0);
@@ -319,8 +491,8 @@ void TestEndToEndOnnxStreaming(const std::string& model_dir) {
   AetherTtsStreamStats stats{};
   AetherTtsStreamGetStats(stream, &stats);
 
-  CHECK(first_audio_char > 0 && first_audio_char <= 6);
-  CHECK(stats.patches_applied > 0);
+  CHECK(first_audio_char > 0 && first_audio_char <= (is_en ? 40 : 6));
+  if (!is_en) CHECK(stats.patches_applied > 0);
   CHECK(stats.patches_clipped_by_commit == 0);
   int32_t frame_diff = std::abs(static_cast<int32_t>(ctx.wav.size()) - oneshot->n_samples) / 256;
   CHECK(frame_diff <= 4);
@@ -410,8 +582,11 @@ int main(int argc, char** argv) {
   fe.Load(meta.vocab, model_dir + "/lexicon", meta.language);
 
   TestFrontendRules(meta, fe);
+  TestNumberNormalization(meta, fe);
   TestZeroDelaySpeculativePatching(meta, fe);
   TestEnglishStreamingParity(meta, fe);
+  TestStreamingParitySentences(meta, fe);
+  TestCApiTextToPhonemes(model_dir);
   TestEndToEndOnnxStreaming(model_dir);
 
   std::cout << "ALL C++ AetherTTS TESTS PASSED!\n";

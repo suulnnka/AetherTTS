@@ -9,6 +9,7 @@
 
 #include "aethertts/c_api.h"
 #include "aethertts/lexicon_frontend.h"
+#include "aethertts/meta.h"
 
 namespace {
 
@@ -79,7 +80,8 @@ void PrintUsage(const char* prog) {
             << "  --threads <int>        CPU threads (default: 2)\n"
             << "  --w8a32 / --int8       Prefer W8A32 / INT8 quantized models (default)\n"
             << "  --fp32                 Use FP32 models instead of W8A32 / INT8\n"
-            << "  --stream-chars <int>   Simulate LLM streaming by pushing N UTF-8 chars per step (0=all at once)\n";
+            << "  --stream-chars <int>   Simulate LLM streaming by pushing N UTF-8 chars per step (0=all at once)\n"
+            << "  --phonemes             Only run the text frontend: print phoneme ids (with lang/boundary) and exit\n";
 }
 
 }  // namespace
@@ -93,6 +95,7 @@ int main(int argc, char** argv) {
   int32_t threads = 2;
   int32_t use_int8 = 1;
   int32_t stream_chars = 0;
+  bool phonemes_only = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -105,6 +108,7 @@ int main(int argc, char** argv) {
     else if (arg == "--fp32") use_int8 = 0;
     else if (arg == "--int8" || arg == "--w8a32") use_int8 = 1;
     else if (arg == "--stream-chars" && i + 1 < argc) stream_chars = std::stoi(argv[++i]);
+    else if (arg == "--phonemes") phonemes_only = true;
     else if (arg == "-h" || arg == "--help") {
       PrintUsage(argv[0]);
       return 0;
@@ -127,6 +131,31 @@ int main(int argc, char** argv) {
   if (!engine) {
     std::cerr << "[Error] Failed to create engine: " << AetherTtsLastError() << "\n";
     return 1;
+  }
+
+  if (phonemes_only) {
+    // 只跑前端：打印 TN / G2P 结果，便于排查数字、时间、缩写等读法
+    aethertts::ModelMeta meta;
+    try {
+      meta = aethertts::LoadModelMeta(model_dir + "/onnx_meta.json");
+    } catch (const std::exception& e) {
+      std::cerr << "[Error] " << e.what() << "\n";
+      AetherTtsDestroyEngine(engine);
+      return 1;
+    }
+    const int32_t n = AetherTtsTextToPhonemes(engine, text.c_str(), 0, nullptr, nullptr, nullptr);
+    std::vector<int64_t> p(n), l(n), b(n);
+    AetherTtsTextToPhonemes(engine, text.c_str(), n, p.data(), l.data(), b.data());
+    std::cout << "lang=" << AetherTtsGetLanguage(engine) << " | " << n << " tokens\n";
+    for (int32_t i = 0; i < n; ++i) {
+      if (i) std::cout << ' ';
+      if (b[i] >= 2 && i > 1) std::cout << "| ";  // 韵律词 / 短语边界
+      std::cout << meta.vocab[static_cast<size_t>(p[i])];
+      if (l[i]) std::cout << "(l=" << l[i] << ')';
+    }
+    std::cout << "\n";
+    AetherTtsDestroyEngine(engine);
+    return 0;
   }
 
   AetherTtsStream* stream = AetherTtsCreateStream(engine, speed);

@@ -90,6 +90,8 @@
   - 新增 `--int8-profile`：`balanced`（默认，额外以 FP32 保护声码器 8 层 Post-GELU `pw2` 高离群层，三段流式共 `23.13 MB`）与 `compact`（最小体积 `16.12 MB`，仍享受 `QUInt8 per-channel` 与敏感微层保护）；
   - `verify_exports` 新增 INT8 三段流式数值审计与 `vocoder_SNR ≥ 30 dB` 溢出硬门禁。
 
+> 注：本节记录 `a10` 落地时（动态量化）的导出方案。当前版本默认量化已切换为 **W8A32**（Weight-Only 对称逐通道 INT8 + FP32 算术，见 `scripts/quantize_qad.py` 与 `scripts/w8a32_quant.py`），`balanced` / `compact` 仅作旧版兼容保留。
+
 ---
 
 ## 3. 门禁自检与 ONNX / INT8 导出实测校验
@@ -128,29 +130,10 @@ python scripts/export_onnx.py \
   --int8-profile balanced
 ```
 
-### 4.2 全链路迭代：启动 `a10`（`v5` 特征缓存）训练、诊断与导出
+### 4.2 全链路迭代：`a10`（`v5` 特征缓存）训练、诊断与导出
+
+同步校验、门禁自检、`full_quality` 训练与 QAD 导出命令见根目录 [README](../README.md#快速开始)。首次训练会自动用 `v5` 重抽真清浊音特征缓存（约数分钟），产物隔离在 `*_a10_fL2` / `*_a10_L4` 目录。不做 QAD、直接导出（默认 W8A32 INT8；`--int8-profile balanced|compact` 回退旧版动态量化）：
 
 ```bash
-# 1. 拉取代码并运行 10 秒同步校验 + 门禁自检
-git pull origin main
-python scripts/sync_phase1_script.py --check
-python scripts/aethertts_phase1.py --selftest --skip-pip
-
-# 2. 启动 a10 full_quality 训练（首次会自动用 v5 重抽真清浊音特征缓存，约数分钟；产物隔离在 *_a10_fL2 / *_a10_L4 目录）
-python scripts/aethertts_phase1.py \
-  --profile full_quality \
-  --dataset bznsyp \
-  --batch-size 64 \
-  --root ./aethertts_exp \
-  --skip-pip
-
-# 3. 跑 8 链路逐级隔离诊断（含 Mod_93Hz / Energy_Holes / Formant_Sharp 审计）
-python scripts/diagnose_phase1.py --root ./aethertts_exp --profile full_quality --num-utts 5
-
-# 4. 导出 a10 离线 + 三段式流式 ONNX（默认 balanced INT8；若需最小体积可加 --int8-profile compact）
-python scripts/export_onnx.py \
-  --root ./aethertts_exp \
-  --profile full_quality \
-  --out-dir ./onnx_export \
-  --quantize-int8
+python scripts/export_onnx.py --root ./aethertts_exp --profile full_quality --out-dir ./onnx_export --quantize-int8
 ```

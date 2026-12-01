@@ -566,13 +566,6 @@ class AetherONNXStreamingEngine:
             )
         yield from sess.finish()
 
-    def stream_synthesize_text_chunks(self, text_chunks, speed: float = 1.0):
-        """零延迟双向流式生成器：直接接收 LLM 文本分片流（支持逐字），边推测边补丁边吐出音频。"""
-        sess = self.create_session(speed=speed)
-        for chunk in text_chunks:
-            yield from sess.push_text(chunk)
-        yield from sess.finish()
-
     def synthesize_ids(self, phoneme_ids: list, lang_ids: list, boundary_ids: list, speed: float = 1.0):
         t0 = time.perf_counter()
         ttfa_ms = None
