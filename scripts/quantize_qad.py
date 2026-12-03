@@ -279,7 +279,7 @@ def _load_text_samples(
 
     if texts:
         # 优先使用零依赖静态词典前端（若存在），否则回退 aethertts_lib 内置前端
-        lex_dir = REPO_ROOT / "onnx_export" / "lexicon"
+        lex_dir = REPO_ROOT / "lexicon"
         has_zh_lex = (lex_dir / "zh_chars.tsv").exists() and (lex_dir / "zh_words.tsv").exists()
         has_en_lex = (lex_dir / "en_words.tsv").exists()
         if has_zh_lex or (language == "en" and has_en_lex):
