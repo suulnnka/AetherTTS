@@ -1,11 +1,11 @@
 # AetherTTS Multi-Platform & Multi-Language Runtime (Sherpa-ONNX Style)
 
-AetherTTS 提供与 `sherpa-onnx` 同构的 **C++17 核心引擎 + 稳定 C ABI (`libaethertts_c_api`) + 离线编译静态词典 (`onnx_export/lexicon/`)**：
+AetherTTS 提供与 `sherpa-onnx` 同构的 **C++17 核心引擎 + 稳定 C ABI (`libaethertts_c_api`) + 离线编译静态词典 (`lexicon/`)**：
 
 - **零 `jieba` / `pypinyin` / `g2p_en` / `nltk` / `PyTorch` 运行时依赖**：中文分词（与 jieba 数学等价的 DAG 动态规划）、多音字消歧、儿化与一/不/三声变调、中英文本正则化 (TN) 与英文 CMUdict 音素映射全部在 C++17 内以纯标准库实现，仅读取静态 TSV 词典。
 - **Python 与 C++ 前端逐 token 一致**（`scripts/lexicon_frontend.py` ↔ `cpp/src/lexicon_frontend.cpp`，由 `scripts/test_frontend.py --native` 回归）：
 - **中英 TN**：基数 / 小数 / 千分位 / 正负号 / 百分比 / 时间 (`9:30` → 九点三十分) / 日期 (`2026-11-30`、`11/30` → 十一月三十日) / 区间 (`3-5` → 三到五) / 比分 / 分数 / 序数 (`3rd` → third / 第三) / 年代 (`1990s`) / 电话与编码逐位 / 货币 (`$9.99` → nine dollars ninety-nine cents) / 温度 (`-5℃` → 负五摄氏度)；紧跟数字的中文量词并入同一音节串（`2个` → 两个、`第2个` → 第二个、`1203室` 逐位读）。
-- **英文**：缩写展开（`Mr.` / `e.g.` / `u.s.` / `Ph.D.`）、全大写缩略词按字母读（US / IT / AM；CPU / NASA 走词典缩略读法）、驼峰词切分（ChatGPT → chat + GPT、OpenAI → open + AI）、OOV 词按词典复合切分（chatgpt → chat + gpt）、标准字母名兜底；人工维护的补充词典 `onnx_export/lexicon/en_extra.tsv`。
+- **英文**：缩写展开（`Mr.` / `e.g.` / `u.s.` / `Ph.D.`）、全大写缩略词按字母读（US / IT / AM；CPU / NASA 走词典缩略读法）、驼峰词切分（ChatGPT → chat + GPT、OpenAI → open + AI）、OOV 词按词典复合切分（chatgpt → chat + gpt）、标准字母名兜底；人工维护的补充词典 `lexicon/en_extra.tsv`。
 - **0 字前端延迟 + 未提交前瞻就地补丁 (`PatchPhonemes`)**：中文字符随到随发，不再在前端 queue 住 2 个字；当后续字符改变多音字/变调/儿化/词界或数字/英文词时，直接向声学引擎未提交的 `L=8` 音素前瞻窗口发送补丁 (`AetherTtsStreamPatchPhonemes`)，已提交生成语音的前缀严格冻结。
 - **跨平台**：支持 Linux (`x86_64`, `aarch64`, `armv7`)、macOS (`arm64`, `x86_64`)、Windows (`x64`)、Android NDK、iOS。
 - **多语言**：统一通过 `cpp/include/aethertts/c_api.h` 暴露 C ABI，开箱支持 C / C++ / Python (`ctypes`) / Go (`cgo`) / Rust (FFI) / C# (P/Invoke) 等语言调用。
@@ -14,10 +14,10 @@ AetherTTS 提供与 `sherpa-onnx` 同构的 **C++17 核心引擎 + 稳定 C ABI 
 
 ## 1. 离线构建静态词典（仅构建资产时运行一次）
 
-仓库 `onnx_export/lexicon/` 已附带预编译词典；如需自定义或重新编译：
+仓库 `lexicon/` 已附带预编译词典；如需自定义或重新编译：
 
 ```bash
-python3 scripts/build_lexicon.py --out-dir ./onnx_export/lexicon --min-freq 30
+python3 scripts/build_lexicon.py --out-dir ./lexicon --min-freq 30
 ```
 
 生成 / 维护：

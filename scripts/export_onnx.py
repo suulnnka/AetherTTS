@@ -78,8 +78,8 @@ def _resolve_export_language(language_arg: str, dataset: str, cfg: dict) -> str:
 
 
 def _copy_language_lexicon(out_dir: Path, language: str):
-    """若导出目录缺少 lexicon/，从仓库 ./onnx_export/lexicon 复制对应语种所需词典 TSV。"""
-    src_dir = REPO_ROOT / "onnx_export" / "lexicon"
+    """若导出目录缺少 lexicon/，从仓库 ./lexicon 复制对应语种所需词典 TSV。"""
+    src_dir = REPO_ROOT / "lexicon"
     dst_dir = out_dir / "lexicon"
     if not src_dir.exists() or src_dir.resolve() == dst_dir.resolve():
         return
@@ -1299,7 +1299,7 @@ def main():
     ap.add_argument("--dummy", action="store_true", help="使用随机初始化的 a10 模型导出（用于无权重环境冒烟测试）")
     ap.add_argument("--mode", default="both", choices=["offline", "streaming", "both"], help="导出模式（默认 both）")
     ap.add_argument("--out-dir", default="", help="ONNX 输出目录（留空时 en 默认 ./onnx_export_en，其余默认 ./onnx_export）")
-    ap.add_argument("--copy-lexicon", action="store_true", default=True, help="若输出目录缺少 lexicon/，自动从 ./onnx_export/lexicon 复制对应语种词典 TSV")
+    ap.add_argument("--copy-lexicon", action="store_true", default=True, help="若输出目录缺少 lexicon/，自动从 ./lexicon 复制对应语种词典 TSV")
     ap.add_argument("--no-copy-lexicon", dest="copy_lexicon", action="store_false", help="不自动复制 lexicon/ 词典目录")
     ap.add_argument("--opset", type=int, default=None, help="指定 ONNX opset（默认 legacy=17, dynamo=18）")
     ap.add_argument("--exporter", default="auto", choices=["auto", "legacy", "dynamo"], help="PyTorch ONNX 导出后端")

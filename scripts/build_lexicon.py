@@ -6,7 +6,7 @@
 供 C++17 核心引擎 (libaethertts_c_api) 与纯标准库 Python 前端 (scripts/lexicon_frontend.py)
 在推理期零依赖直接加载（推理期彻底移除 jieba / pypinyin / g2p_en / nltk）。
 
-输出目录（默认 ./onnx_export/lexicon/）：
+输出目录（默认 ./lexicon/）：
   - zh_chars.tsv : char<TAB>freq<TAB>pinyin_tone3        （覆盖 20,901+ 常用汉字，0 <unk>）
   - zh_words.tsv : word<TAB>freq[<TAB>py1 py2 ...]       （融合 pypinyin 全量多音词表 + jieba 高频词频，同默认读音时省略第 3 列）
   - en_words.tsv : word<TAB>ARPABET1 ARPABET2 ...        （来自 CMUdict，全部校验在模型词表内）
@@ -214,7 +214,7 @@ def build_en_lexicon(out_dir: Path, fe: BilingualPhonemeFrontend):
 
 def main():
     ap = argparse.ArgumentParser(description="编译 AetherTTS 零依赖静态词典 (zh_chars.tsv / zh_words.tsv / en_words.tsv)")
-    ap.add_argument("--out-dir", default="./onnx_export/lexicon", help="静态词典输出目录")
+    ap.add_argument("--out-dir", default="./lexicon", help="静态词典输出目录")
     ap.add_argument("--min-freq", type=int, default=30, help="jieba 词典保留最低词频（pypinyin 多音词全量保留）")
     args = ap.parse_args()
 

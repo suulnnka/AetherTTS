@@ -87,7 +87,8 @@ AetherTTS/
 ├── cpp/                                          # sherpa-onnx 风格 C++17 流式引擎 + 稳定 C ABI (libaethertts_c_api) + CLI / 单测
 ├── bindings/                                     # 多语言绑定（C / Python / Go / Rust / C# / Node.js）与跨平台编译指南
 ├── web/index.html                                # 网页演示端
-├── onnx_export/                                  # 中文模型目录：仅跟踪 lexicon/（含人工维护的 en_extra.tsv）与 onnx_meta.json，*.onnx 为本地导出产物
+├── lexicon/                                      # 入库的静态词典源文件（zh_chars / zh_words / en_words，含人工维护的 en_extra.tsv），导出时复制到模型目录
+├── onnx_export/                                  # 中文模型目录（本地导出产物，不入库）：*.onnx / onnx_meta.json / lexicon/ 运行时副本
 ├── data/
 │   ├── datasets.yaml                             # 训练 / 前端 / 评测 / 蒸馏教师资源清单（含已核实链接与协议）
 │   └── README.md                                 # 单音色数据策略与商用许可分级

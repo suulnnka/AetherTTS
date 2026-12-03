@@ -26,7 +26,7 @@ from scripts.lexicon_frontend import (  # noqa: E402
     normalize_number,
 )
 
-LEXICON_DIR = REPO_ROOT / "onnx_export" / "lexicon"
+LEXICON_DIR = REPO_ROOT / "lexicon"
 NATIVE_DIRS = []
 FRONTENDS = {}
 
