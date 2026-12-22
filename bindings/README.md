@@ -49,6 +49,10 @@ cmake --build cpp/build -j
 python scripts/test_frontend.py --native         # Python 前端单测 + 与 C++ 前端逐 token 一致性
 ```
 
+峰值内存（进程 RSS，x86 桌面 / glibc / onnxruntime 1.32 / 2 线程，流式且回调即丢弃音频；ARM 开发板待实测）：
+C++ 引擎 W8A32 中文约 `99 MB`、英文约 `101 MB`；`--w8a8`（int8 GEMM）约 `71 / 73 MB`；FP32 与 W8A32 持平。
+网页服务进程在此基础上多约 `30 MB`（Python + numpy），且每个用到的「语种 × 精度」组合各占一个引擎。
+
 ### 交叉编译示例（嵌入式 Linux ARM64 / Android / macOS）
 
 ```bash
@@ -71,6 +75,10 @@ cmake --build cpp/build-arm64 -j
 ./cpp/build/aethertts_cli --model-dir ./onnx_export \
   --text "你好，请问今天北京银行的行长一会儿见吗？帮我把 Wi-Fi 切换到 5G。" \
   --stream-chars 1 --out out_cpp.wav
+
+# 精度：默认 W8A32-QAD（与 FP32 数值等价）；--fp32 加载 FP32 权重；--w8a8 让 INT8 权重走 int8 GEMM
+#（激活由 onnxruntime 动态 INT8 量化：峰值内存再降约 28%，但输出与 W8A32 不同，需盲听验收）
+./cpp/build/aethertts_cli --model-dir ./onnx_export --w8a8 --text "你好。" --out out_w8a8.wav
 ```
 
 ### C11
@@ -86,8 +94,9 @@ python3 bindings/python/aethertts_native.py --model-dir ./onnx_export --stream-c
 常用接口：`NativeAetherEngine.text_to_tokens(text)`（C++ 前端：文本 → 音素 id，调试 / 一致性测试）、
 `NativeAetherEngine.iter_stream(text, speed, push_chars=1)`（纯流式生成器：按字符推入，逐块产出 float32 裸音频）、
 `stream.push_text(text, on_chunk_bytes=cb)`（字节级音频回调，服务端用 `numpy.frombuffer` 零拷贝）。
-新增 C ABI：`AetherTtsTextToPhonemes` / `AetherTtsGetLanguage`。网页服务 `scripts/aethertts_server_onnx.py` 默认即走此绑定
-（INT8 QAD、逐字符推入纯流式），网页端可选 自动 / 中文 / English。
+新增 C ABI：`AetherTtsTextToPhonemes` / `AetherTtsGetLanguage`；`AetherTtsConfig.use_int8` 取 `0` = FP32、`1` = W8A32（默认）、`2` = W8A8
+（Python 绑定为 `NativeAetherEngine(..., use_int8=False)` / `w8a8=True`）。网页服务 `scripts/aethertts_server_onnx.py` 默认即走此绑定
+（INT8 QAD、逐字符推入纯流式），网页端可选 自动 / 中文 / English，精度可选 W8A32-QAD / W8A8 / FP32（`--precision` 指定默认档）。
 或直接通过 `scripts/infer_onnx.py`（自动使用纯标准库静态词典前端，也可加 `--native` 走 C++ 引擎）：
 ```bash
 python3 scripts/infer_onnx.py --onnx-dir ./onnx_export --mode streaming --int8 --stream-chars 1 \

@@ -336,6 +336,7 @@ class NativeAetherEngine:
         num_threads: int = 2,
         provider: str = "cpu",
         lib_path: Optional[str] = None,
+        w8a8: bool = False,
     ):
         self.lib_path = find_native_library(lib_path)
         self._lib = ctypes.CDLL(str(self.lib_path))
@@ -350,7 +351,7 @@ class NativeAetherEngine:
         self._provider_b = provider.encode("utf-8")
         cfg.model_dir = self._model_dir_b
         cfg.lexicon_dir = self._lex_dir_b
-        cfg.use_int8 = 1 if use_int8 else 0
+        cfg.use_int8 = 2 if w8a8 else (1 if use_int8 else 0)  # 0 FP32 / 1 W8A32 / 2 W8A8
         cfg.num_threads = int(num_threads)
         cfg.provider = self._provider_b
 
@@ -366,6 +367,9 @@ class NativeAetherEngine:
             self.quantization_scheme = raw_q.decode("utf-8", errors="replace") if raw_q else "fp32"
         else:
             self.quantization_scheme = "int8" if use_int8 else "fp32"
+        if w8a8 and (not hasattr(self._lib, "AetherTtsGetQuantizationScheme") or self.quantization_scheme in ("w8a32", "w8a32_qad")):
+            self.close()  # 旧版原生库把 use_int8=2 当作普通 INT8（W8A32）处理
+            raise RuntimeError("当前 libaethertts_c_api 不支持 W8A8，请重新编译 cpp/")
         meta_path = Path(self._model_dir_b.decode("utf-8")) / "onnx_meta.json"
         self.meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         self.vocab = list(self.meta.get("vocab") or [])

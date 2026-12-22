@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -116,13 +117,42 @@ class LexiconFrontend {
   static char32_t NormalizeChar(char32_t cp);
 
  private:
-  struct WordEntry {
-    int32_t freq = 1;
-    std::vector<std::string> override_pinyin;  // Empty if matches per-char defaults
+  // Flat lexicon storage. The TSVs hold ~127k English and ~90k Chinese entries; as node-based
+  // containers (unordered_map<string, vector<string>> etc.) that is ~45 MB + ~23 MB resident,
+  // as sorted indexes over one key blob per language with interned ids only a few MB.
+  struct ZhChar {
+    char32_t cp;
+    int32_t freq;
+    uint32_t py_id;  // index into syl_pool_
+  };
+  struct ZhWord {
+    uint32_t key_off;
+    uint32_t ovr_off;  // index into zh_ovr_
+    int32_t freq;
+    uint16_t key_len;
+    uint16_t n_ovr;
+  };
+  struct EnWord {
+    uint32_t key_off;
+    uint32_t ids_off;  // index into en_ids_
+    uint16_t key_len;
+    uint16_t n_ids;
+  };
+  struct KeyRef {  // bytes of one key inside a key blob
+    uint32_t off;
+    uint16_t len;
   };
 
   void SplitZhSyllable(const std::string& syl, std::vector<std::string>& out) const;
   bool IsLexicalNonErhua(const std::vector<char32_t>& chars, size_t idx) const;
+
+  // Lexicon lookups: binary search over the sorted indexes.
+  const ZhChar* FindZhChar(char32_t cp) const;
+  const ZhWord* FindZhWord(std::string_view w) const;
+  bool HasZhPrefix(std::string_view w) const;
+  bool EnWordsGet(std::string_view w, std::vector<std::string>& phonemes) const;  // replaces on hit
+  bool EnWordsAppend(std::string_view w, std::vector<std::string>& phonemes) const;
+  bool HasEnWord(std::string_view w) const;
 
   // English helpers (mirror scripts/lexicon_frontend.py)
   void EnPush(std::vector<std::string>& phs, const std::string& arpabets) const;
@@ -138,6 +168,7 @@ class LexiconFrontend {
   void EnDottedPhonemes(const std::string& raw, std::vector<std::string>& phs) const;
 
   std::unordered_map<std::string, int64_t> tok2id_;
+  std::vector<std::string> vocab_;  // vocab_[id] is the token string (expands en_ids_)
   int64_t pad_id_ = 0;
   int64_t bos_id_ = 1;
   int64_t eos_id_ = 2;
@@ -146,15 +177,19 @@ class LexiconFrontend {
   bool has_zh_ = false;
 
   // Chinese lexicon
-  std::unordered_map<char32_t, std::string> zh_char_py_;
-  std::unordered_map<char32_t, int32_t> zh_char_freq_;
-  std::unordered_map<std::string, WordEntry> zh_words_;
-  std::unordered_set<std::string> zh_prefixes_;
+  std::vector<ZhChar> zh_chars_;      // sorted by cp
+  std::vector<std::string> syl_pool_;  // interned pinyin syllables ("ni3", ...)
+  std::string zh_keys_;               // UTF-8 word keys, back to back
+  std::vector<ZhWord> zh_words_;      // sorted by key
+  std::vector<uint32_t> zh_ovr_;      // override pinyin ids into syl_pool_
+  std::vector<KeyRef> zh_prefixes_;   // every UTF-8 prefix of a zh word, sorted + deduplicated
   size_t max_word_len_ = 8;
   double log_total_freq_ = 1.0;
 
-  // English lexicon (lowercase -> "en_XX" phoneme tokens)
-  std::unordered_map<std::string, std::vector<std::string>> en_words_;
+  // English lexicon: lowercase key -> "en_XX" phoneme vocab ids
+  std::string en_keys_;
+  std::vector<EnWord> en_words_;  // sorted by key
+  std::vector<uint16_t> en_ids_;
 };
 
 // Zero-delay speculative streaming frontend with uncommitted lookahead patching.

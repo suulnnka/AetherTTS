@@ -25,6 +25,7 @@
 | **生成范式** | **单步直出 + 连续相位啁啾谐波源-滤波器**：显式 Duration + 多尺度空洞 `F0/UV`/Energy 预测 + 6 层空洞帧解码器 + 48 阶因果线性啁啾谐波源 `CausalVocosLite`；推理端到端 `~11.50M`（声学 `5.15M` + 声码器 `6.35M`），Aligner / 深监督头 / 训练期 2D Mel 判别器全部剥离 |
 | **流式能力** | **流式输入（对接 LLM）+ 流式输出**：前端消歧滑窗与声学右前瞻共享 `L=8` 音素预算（英文默认 `L=12`，Chunk 0 渐进首块前瞻 `L0=6`）；未旋转 K 局部相对 RoPE 支持数小时不重置状态；首包 `7` 帧（75 ms）在首个文本块内出声，稳态切回 `16` 帧 |
 | **延迟与速度** | 目标纯 CPU `RTF < 0.10`、`TTFA < 150 ms`（桌面 2 线程 INT8 实测 `TTFA ≈ 28 ms`、`RTF ≈ 0.149`） |
+| **内存占用** | C++ 流式引擎峰值 RSS：W8A32 中文 `≈ 99 MB` / 英文 `≈ 101 MB`，W8A8（int8 GEMM，输出需盲听验收）`≈ 71 / 73 MB`（x86 桌面、glibc、2 线程、流式且回调即丢弃实测；ARM 开发板待实测） |
 | **数据与训练控时** | **严格控量（12–25 小时黄金单音色语料）**：商用友好优先 + Apache 2.0 大模型离线蒸馏造数，单卡数小时内收敛 |
 
 ---
@@ -50,7 +51,7 @@ cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_DIR=/path/to/
 cmake --build cpp/build -j
 python scripts/test_frontend.py --native          # Python 前端单测 + 与 C++ 前端逐 token 一致性
 
-# 4) 网页演示：默认走 Python 绑定 -> libaethertts_c_api（INT8 QAD、逐字符推入纯流式），网页端可选 自动 / 中文 / English
+# 4) 网页演示：默认走 Python 绑定 -> libaethertts_c_api（INT8 QAD、逐字符推入纯流式），网页端可选 自动 / 中文 / English，精度可选 W8A32-QAD / W8A8 / FP32
 python scripts/aethertts_server_onnx.py           # http://127.0.0.1:8001
 ```
 

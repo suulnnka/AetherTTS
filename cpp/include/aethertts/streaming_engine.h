@@ -16,6 +16,10 @@ struct EngineOptions {
   std::string model_dir;
   std::string lexicon_dir;
   bool use_int8 = true;
+  // W8A8 (opt-in): run the W8A32 INT8 weights through ONNX Runtime's int8 GEMM with
+  // dynamically quantized activations instead of folding them back to FP32. Cuts resident
+  // memory by roughly a third, but the output is no longer numerically equivalent to FP32.
+  bool int8_activations = false;
   int32_t num_threads = 2;
   std::string provider = "cpu";
 };
@@ -70,6 +74,7 @@ class AetherEngine {
 
   const ModelMeta& meta() const { return meta_; }
   const LexiconFrontend& frontend() const { return frontend_; }
+  // "w8a32_qad", "w8a32", "w8a8_qad", "w8a8", "int8", or "fp32".
   const std::string& quantization_scheme() const { return quantization_scheme_; }
 
   std::vector<float> Synthesize(const std::string& utf8_text,

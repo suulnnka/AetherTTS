@@ -255,6 +255,32 @@ std::vector<std::string> SplitWs(const std::string& s) {
   return out;
 }
 
+// Collapse a sorted range so that the last of every run of equal keys wins, matching the
+// map[key] = value semantics on repeated TSV lines.
+template <typename T, typename KeyOf>
+void KeepLastPerKey(std::vector<T>& rows, KeyOf key_of) {
+  size_t w = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (w > 0 && key_of(rows[w - 1]) == key_of(rows[i])) {
+      rows[w - 1] = rows[i];
+    } else {
+      rows[w++] = rows[i];
+    }
+  }
+  rows.resize(w);
+  rows.shrink_to_fit();
+}
+
+// Binary search a sorted index whose rows are keyed by their (key_off, key_len) bytes of blob.
+template <typename T>
+const T* FindByKey(const std::vector<T>& rows, const std::string& blob, std::string_view key) {
+  auto it = std::lower_bound(rows.begin(), rows.end(), key, [&](const T& e, std::string_view k) {
+    return std::string_view(blob.data() + e.key_off, e.key_len) < k;
+  });
+  if (it == rows.end()) return nullptr;
+  return std::string_view(blob.data() + it->key_off, it->key_len) == key ? &*it : nullptr;
+}
+
 std::string Utf32ToStr(const std::u32string& s) {
   std::vector<char32_t> cps(s.begin(), s.end());
   return LexiconFrontend::EncodeUtf8(cps);
@@ -1151,6 +1177,10 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
   for (size_t i = 0; i < vocab.size(); ++i) {
     tok2id_[vocab[i]] = static_cast<int64_t>(i);
   }
+  if (vocab.size() > 0xFFFF) {
+    throw std::runtime_error("LexiconFrontend: vocab must have at most 65535 tokens");
+  }
+  vocab_ = vocab;
   pad_id_ = TokenId("<pad>");
   bos_id_ = TokenId("<bos>");
   eos_id_ = TokenId("<eos>");
@@ -1161,12 +1191,26 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
   }
   if (default_lang_.empty()) default_lang_ = "bilingual";
 
-  zh_char_py_.clear();
-  zh_char_freq_.clear();
+  zh_chars_.clear();
+  syl_pool_.clear();
+  zh_keys_.clear();
   zh_words_.clear();
+  zh_ovr_.clear();
   zh_prefixes_.clear();
+  en_keys_.clear();
   en_words_.clear();
+  en_ids_.clear();
   max_word_len_ = 2;
+
+  // Build-time interning of pinyin syllables; only syl_pool_ survives Load().
+  std::unordered_map<std::string, uint32_t> syl_ids;
+  auto intern_syl = [&](const std::string& syl) -> uint32_t {
+    auto it = syl_ids.find(syl);
+    if (it != syl_ids.end()) return it->second;
+    syl_ids.emplace(syl, static_cast<uint32_t>(syl_pool_.size()));
+    syl_pool_.push_back(syl);
+    return static_cast<uint32_t>(syl_pool_.size() - 1);
+  };
 
   double total_freq = 0.0;
   bool has_zh_chars = false;
@@ -1191,10 +1235,12 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
         if (cps.size() != 1) continue;
         int32_t fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
         std::string py = line.substr(t2 + 1);
-        zh_char_py_[cps[0]] = py;
-        zh_char_freq_[cps[0]] = fr;
+        zh_chars_.push_back({cps[0], fr, intern_syl(py)});
         total_freq += static_cast<double>(fr);
       }
+      std::stable_sort(zh_chars_.begin(), zh_chars_.end(),
+                       [](const ZhChar& a, const ZhChar& b) { return a.cp < b.cp; });
+      KeepLastPerKey(zh_chars_, [](const ZhChar& e) { return e.cp; });
     }
   }
 
@@ -1212,32 +1258,62 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
         if (t1 == std::string::npos) continue;
         std::string w = line.substr(0, t1);
         auto t2 = line.find('\t', t1 + 1);
+        if (w.size() > 0xFFFF) continue;  // key_len is 16-bit
         int32_t fr = 1;
-        WordEntry entry;
+        ZhWord entry{};
+        entry.ovr_off = static_cast<uint32_t>(zh_ovr_.size());
         if (t2 == std::string::npos) {
           fr = std::max(1, std::stoi(line.substr(t1 + 1)));
         } else {
           fr = std::max(1, std::stoi(line.substr(t1 + 1, t2 - t1 - 1)));
           std::istringstream iss(line.substr(t2 + 1));
           std::string p;
-          while (iss >> p) entry.override_pinyin.push_back(p);
+          while (iss >> p) zh_ovr_.push_back(intern_syl(p));
         }
         entry.freq = fr;
         total_freq += static_cast<double>(fr);
 
         auto cps = DecodeUtf8(w);
         if (cps.size() > max_word_len_) max_word_len_ = cps.size();
-        std::string pref;
-        for (size_t k = 0; k < cps.size(); ++k) {
-          pref += EncodeUtf8Char(cps[k]);
-          zh_prefixes_.insert(pref);
-        }
-        zh_words_[std::move(w)] = std::move(entry);
+        entry.key_off = static_cast<uint32_t>(zh_keys_.size());
+        entry.key_len = static_cast<uint16_t>(w.size());
+        entry.n_ovr = static_cast<uint16_t>(zh_ovr_.size() - entry.ovr_off);
+        zh_keys_ += w;
+        zh_words_.push_back(entry);
       }
+      auto key_of = [&](const ZhWord& e) {
+        return std::string_view(zh_keys_.data() + e.key_off, e.key_len);
+      };
+      std::stable_sort(zh_words_.begin(), zh_words_.end(),
+                       [&](const ZhWord& a, const ZhWord& b) { return key_of(a) < key_of(b); });
+      KeepLastPerKey(zh_words_, key_of);
+      zh_keys_.shrink_to_fit();
+      zh_ovr_.shrink_to_fit();
+
+      // Prefix index for the DAG segmenter: every UTF-8 prefix of every word, the word itself
+      // included. Each prefix is a (offset, length) into zh_keys_, so no bytes are duplicated.
+      auto ref_of = [&](const KeyRef& r) {
+        return std::string_view(zh_keys_.data() + r.off, r.len);
+      };
+      for (const ZhWord& e : zh_words_) {
+        std::string_view key = key_of(e);
+        for (size_t k = 0; k < key.size();) {
+          ++k;
+          while (k < key.size() && (static_cast<unsigned char>(key[k]) & 0xC0) == 0x80) ++k;
+          zh_prefixes_.push_back({e.key_off, static_cast<uint16_t>(k)});
+        }
+      }
+      std::sort(zh_prefixes_.begin(), zh_prefixes_.end(),
+                [&](const KeyRef& a, const KeyRef& b) { return ref_of(a) < ref_of(b); });
+      zh_prefixes_.erase(std::unique(zh_prefixes_.begin(), zh_prefixes_.end(),
+                                     [&](const KeyRef& a, const KeyRef& b) { return ref_of(a) == ref_of(b); }),
+                         zh_prefixes_.end());
+      zh_prefixes_.shrink_to_fit();
     }
   }
 
   log_total_freq_ = std::log(std::max(total_freq, 1.0));
+  syl_pool_.shrink_to_fit();
 
   // 3. Load en_words.tsv (CMUdict) then en_extra.tsv (curated overrides); both optional
   for (const char* fn : {"en_words.tsv", "en_extra.tsv"}) {
@@ -1251,14 +1327,30 @@ void LexiconFrontend::Load(const std::vector<std::string>& vocab,
       auto t1 = line.find('\t');
       if (t1 == std::string::npos || t1 == 0) continue;
       std::istringstream iss(line.substr(t1 + 1));
-      std::vector<std::string> phs;
       std::string p;
+      std::vector<uint16_t> ids;
       while (iss >> p) {
         std::string tok = "en_" + p;
-        if (tok2id_.count(tok) > 0) phs.push_back(std::move(tok));
+        auto it = tok2id_.find(tok);
+        if (it != tok2id_.end()) ids.push_back(static_cast<uint16_t>(it->second));
       }
-      if (!phs.empty()) en_words_[LowerAscii(line.substr(0, t1))] = std::move(phs);
+      std::string w = LowerAscii(line.substr(0, t1));
+      if (ids.empty() || w.size() > 0xFFFF) continue;  // key_len is 16-bit
+      en_words_.push_back({static_cast<uint32_t>(en_keys_.size()), static_cast<uint32_t>(en_ids_.size()),
+                           static_cast<uint16_t>(w.size()), static_cast<uint16_t>(ids.size())});
+      en_keys_ += w;
+      en_ids_.insert(en_ids_.end(), ids.begin(), ids.end());
     }
+  }
+  {
+    auto key_of = [&](const EnWord& e) {
+      return std::string_view(en_keys_.data() + e.key_off, e.key_len);
+    };
+    std::stable_sort(en_words_.begin(), en_words_.end(),
+                     [&](const EnWord& a, const EnWord& b) { return key_of(a) < key_of(b); });
+    KeepLastPerKey(en_words_, key_of);
+    en_keys_.shrink_to_fit();
+    en_ids_.shrink_to_fit();
   }
 
   has_zh_ = has_zh_chars && has_zh_words;
@@ -1283,6 +1375,46 @@ int64_t LexiconFrontend::TokenId(const std::string& tok) const {
   return it != tok2id_.end() ? it->second : unk_id_;
 }
 
+const LexiconFrontend::ZhChar* LexiconFrontend::FindZhChar(char32_t cp) const {
+  auto it = std::lower_bound(zh_chars_.begin(), zh_chars_.end(), cp,
+                             [](const ZhChar& e, char32_t c) { return e.cp < c; });
+  return (it != zh_chars_.end() && it->cp == cp) ? &*it : nullptr;
+}
+
+const LexiconFrontend::ZhWord* LexiconFrontend::FindZhWord(std::string_view w) const {
+  return FindByKey(zh_words_, zh_keys_, w);
+}
+
+bool LexiconFrontend::HasZhPrefix(std::string_view w) const {
+  auto it = std::lower_bound(zh_prefixes_.begin(), zh_prefixes_.end(), w,
+                             [&](const KeyRef& r, std::string_view k) {
+                               return std::string_view(zh_keys_.data() + r.off, r.len) < k;
+                             });
+  return it != zh_prefixes_.end() &&
+         std::string_view(zh_keys_.data() + it->off, it->len) == w;
+}
+
+bool LexiconFrontend::EnWordsGet(std::string_view w, std::vector<std::string>& phonemes) const {
+  const EnWord* e = FindByKey(en_words_, en_keys_, w);
+  if (!e) return false;
+  phonemes.clear();
+  phonemes.reserve(e->n_ids);
+  for (uint32_t i = 0; i < e->n_ids; ++i) phonemes.push_back(vocab_[en_ids_[e->ids_off + i]]);
+  return true;
+}
+
+bool LexiconFrontend::EnWordsAppend(std::string_view w, std::vector<std::string>& phonemes) const {
+  const EnWord* e = FindByKey(en_words_, en_keys_, w);
+  if (!e) return false;
+  phonemes.reserve(phonemes.size() + e->n_ids);
+  for (uint32_t i = 0; i < e->n_ids; ++i) phonemes.push_back(vocab_[en_ids_[e->ids_off + i]]);
+  return true;
+}
+
+bool LexiconFrontend::HasEnWord(std::string_view w) const {
+  return FindByKey(en_words_, en_keys_, w) != nullptr;
+}
+
 std::vector<std::pair<size_t, size_t>> LexiconFrontend::SegmentZh(
     const std::vector<char32_t>& chars) const {
   const size_t n = chars.size();
@@ -1296,8 +1428,8 @@ std::vector<std::pair<size_t, size_t>> LexiconFrontend::SegmentZh(
 
   for (size_t idx = n; idx-- > 0;) {
     // Always allow single-char step
-    auto it_ch = zh_char_freq_.find(chars[idx]);
-    double ch_fr = (it_ch != zh_char_freq_.end()) ? static_cast<double>(it_ch->second) : 1.0;
+    const ZhChar* zc = FindZhChar(chars[idx]);
+    double ch_fr = zc ? static_cast<double>(zc->freq) : 1.0;
     double best = std::log(ch_fr) - log_total_freq_ + dp[idx + 1];
     size_t best_end = idx + 1;
 
@@ -1305,11 +1437,11 @@ std::vector<std::pair<size_t, size_t>> LexiconFrontend::SegmentZh(
     const size_t lim = std::min(n, idx + max_word_len_);
     for (size_t j = idx + 1; j < lim; ++j) {
       cand += EncodeUtf8Char(chars[j]);
-      if (zh_prefixes_.find(cand) == zh_prefixes_.end()) break;
-      auto it_w = zh_words_.find(cand);
-      if (it_w != zh_words_.end()) {
+      if (!HasZhPrefix(cand)) break;
+      const ZhWord* zw = FindZhWord(cand);
+      if (zw) {
         double score =
-            std::log(static_cast<double>(it_w->second.freq)) - log_total_freq_ +
+            std::log(static_cast<double>(zw->freq)) - log_total_freq_ +
             dp[j + 1];
         if (score > best) {
           best = score;
@@ -1450,18 +1582,18 @@ std::vector<LexiconFrontend::SyllableUnit> LexiconFrontend::ZhSpanToUnits(
     if (s1 - s0 >= 2) {
       std::string w;
       for (size_t k = s0; k < s1; ++k) w += EncodeUtf8Char(chars[k]);
-      auto it = zh_words_.find(w);
-      if (it != zh_words_.end() && it->second.override_pinyin.size() == (s1 - s0)) {
+      const ZhWord* zw = FindZhWord(w);
+      if (zw && zw->n_ovr == (s1 - s0)) {
         for (size_t k = 0; k < s1 - s0; ++k) {
-          raw_pys[s0 + k] = it->second.override_pinyin[k];
+          raw_pys[s0 + k] = syl_pool_[zh_ovr_[zw->ovr_off + k]];
         }
         filled = true;
       }
     }
     if (!filled) {
       for (size_t k = s0; k < s1; ++k) {
-        auto it = zh_char_py_.find(chars[k]);
-        raw_pys[k] = (it != zh_char_py_.end()) ? it->second : "";
+        const ZhChar* zc = FindZhChar(chars[k]);
+        raw_pys[k] = zc ? syl_pool_[zc->py_id] : "";
       }
     }
   }
@@ -1716,36 +1848,28 @@ void LexiconFrontend::EnAppendEd(std::vector<std::string>& phs) const {
 
 bool LexiconFrontend::EnLookup(const std::string& w, std::vector<std::string>& phs) const {
   // 整词 / 孤立单字母 / 所有格 / 粘着形式 / 连字符复合词查词典；命中返回 true 并追加音素
-  auto it = en_words_.find(w);
-  if (it != en_words_.end()) {
-    AppendWords(phs, it->second);
-    return true;
-  }
+  if (EnWordsAppend(w, phs)) return true;
   if (w.size() == 1 && std::isalpha(static_cast<unsigned char>(w[0])) && w != "a") {
     EnLettersPhonemes(w, phs);  // "a" 冠词由调用方按大小写区分
     return true;
   }
   if (w.size() > 1 && w.back() == '\'') {
-    auto b = en_words_.find(w.substr(0, w.size() - 1));
-    if (b != en_words_.end()) {
-      AppendWords(phs, b->second);
-      return true;
-    }
+    if (EnWordsAppend(std::string_view(w).substr(0, w.size() - 1), phs)) return true;
   }
   auto apos = w.rfind('\'');
   if (apos != std::string::npos && apos > 0) {
     const std::string stem = w.substr(0, apos);
     const std::string cl = w.substr(apos + 1);
-    auto sit = en_words_.find(stem);
-    if (!stem.empty() && sit != en_words_.end()) {
+    std::vector<std::string> stem_phs;
+    if (!stem.empty() && EnWordsGet(stem, stem_phs)) {
       auto cit = kEnClitics.find(cl);
       if (cit != kEnClitics.end()) {
-        AppendWords(phs, sit->second);
+        AppendWords(phs, stem_phs);
         EnPush(phs, cit->second);
         return true;
       }
       if (cl == "s") {
-        AppendWords(phs, sit->second);
+        AppendWords(phs, stem_phs);
         const bool hiz = EndsWith(stem, "s") || EndsWith(stem, "x") || EndsWith(stem, "z") ||
                          EndsWith(stem, "ch") || EndsWith(stem, "sh") ||
                          (!phs.empty() && kEnSibilantPhs.count(phs.back()) > 0);
@@ -1788,19 +1912,15 @@ bool LexiconFrontend::EnSuffixPhonemes(const std::string& w, std::vector<std::st
   auto stem_lookup = [&](const std::string& stem, bool allow_e, bool allow_dedup, bool allow_y,
                          std::vector<std::string>& base) -> bool {
     if (stem.size() < 2) return false;
-    auto it = en_words_.find(stem);
-    if (it != en_words_.end()) { base = it->second; return true; }
-    if (allow_e) {
-      it = en_words_.find(stem + "e");
-      if (it != en_words_.end()) { base = it->second; return true; }
+    if (EnWordsGet(stem, base)) return true;
+    if (allow_e && EnWordsGet(stem + "e", base)) return true;
+    if (allow_dedup && stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] &&
+        EnWordsGet(stem.substr(0, stem.size() - 1), base)) {
+      return true;
     }
-    if (allow_dedup && stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2]) {
-      it = en_words_.find(stem.substr(0, stem.size() - 1));
-      if (it != en_words_.end()) { base = it->second; return true; }
-    }
-    if (allow_y && stem.size() >= 3 && stem.back() == 'i') {
-      it = en_words_.find(stem.substr(0, stem.size() - 1) + "y");
-      if (it != en_words_.end()) { base = it->second; return true; }
+    if (allow_y && stem.size() >= 3 && stem.back() == 'i' &&
+        EnWordsGet(stem.substr(0, stem.size() - 1) + "y", base)) {
+      return true;
     }
     return false;
   };
@@ -1841,9 +1961,7 @@ bool LexiconFrontend::EnSuffixPhonemes(const std::string& w, std::vector<std::st
     const std::string stem = w.substr(0, w.size() - sfx.size());
     if (stem.size() < 2) continue;
     if (sfx == "ies" || sfx == "iness") {
-      auto it = en_words_.find(stem + "y");
-      if (it != en_words_.end()) {
-        out = it->second;
+      if (EnWordsGet(stem + "y", out)) {
         if (!out.empty() && (out.back() == "en_IY0" || out.back() == "en_IY1" || out.back() == "en_IH0")) {
           out.pop_back();
         }
@@ -1886,14 +2004,7 @@ bool LexiconFrontend::EnMorphPhonemes(const std::string& w, std::vector<std::str
     if (w.size() >= pfx.size() + 3 && w.compare(0, pfx.size(), pfx) == 0) {
       const std::string rest = w.substr(pfx.size());
       std::vector<std::string> tail;
-      auto it = en_words_.find(rest);
-      bool ok = false;
-      if (it != en_words_.end()) {
-        tail = it->second;
-        ok = true;
-      } else {
-        ok = EnSuffixPhonemes(rest, tail);
-      }
+      const bool ok = EnWordsGet(rest, tail) || EnSuffixPhonemes(rest, tail);
       if (ok && !tail.empty()) {
         out.clear();
         EnPush(out, kv.second);
@@ -2034,7 +2145,7 @@ bool LexiconFrontend::EnCompoundSplit(const std::string& w, std::vector<std::str
   std::string best_a, best_b;
   for (size_t k = 3; k < n - 2; ++k) {
     const std::string a = w.substr(0, k), b = w.substr(k);
-    if (en_words_.count(a) > 0 && en_words_.count(b) > 0) {
+    if (HasEnWord(a) && HasEnWord(b)) {
       if (!found || k > best_a.size()) {
         best_a = a;
         best_b = b;
@@ -2195,8 +2306,8 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
     std::vector<std::string> merged;
     for (const auto& p : SplitCamel(raw)) {
       if (!merged.empty() &&
-          (merged.back().size() <= 2 || en_words_.count(LowerAscii(p)) == 0) &&
-          en_words_.count(LowerAscii(merged.back() + p)) > 0) {
+          (merged.back().size() <= 2 || !HasEnWord(LowerAscii(p))) &&
+          HasEnWord(LowerAscii(merged.back() + p))) {
         merged.back() += p;
       } else {
         merged.push_back(p);
@@ -2206,7 +2317,7 @@ void LexiconFrontend::EnWordPhonemes(const std::string& raw, bool spell, std::ve
       if (i) phs.push_back(" ");
       const std::string& mp = merged[i];
       const std::string mpl = LowerAscii(mp);
-      if (IsAllUpper(mp) && mp.size() <= 5 && en_words_.count(mpl) == 0) {
+      if (IsAllUpper(mp) && mp.size() <= 5 && !HasEnWord(mpl)) {
         EnLettersPhonemes(mp, phs);
       } else if (IsAllUpper(mp) && mp.size() <= 3 && kEnCapsCommonWords.count(mpl) > 0) {
         EnLettersPhonemes(mp, phs);

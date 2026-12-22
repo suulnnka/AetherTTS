@@ -71,12 +71,19 @@ def _has_fp32_models(onnx_dir: Path, mode: str) -> bool:
     return all((onnx_dir / f"{stem}.onnx").exists() for stem in MODEL_STEMS[mode])
 
 
+def _w8a8_capable(meta: dict, onnx_dir: Path) -> bool:
+    """W8A8 依赖 W8A32 导出的 INT8 图（int8 权重 + DequantizeLinear，激活由运行时动态量化）。"""
+    q_meta = meta.get("quantization") or {}
+    scheme = str(q_meta.get("scheme", "")).lower()
+    return scheme == "w8a32" or any((onnx_dir / f"{stem}.w8a32.onnx").exists() for stem in MODEL_STEMS["streaming"])
+
+
 def _fmt_precision(precision: str) -> str:
     return precision.replace("_", "-").upper()
 
 
 def _scheme_to_precision(scheme: str) -> str:
-    return {"w8a32_qad": "w8a32_qad", "w8a32": "w8a32", "int8": "int8"}.get(scheme, "fp32")
+    return {"w8a32_qad": "w8a32_qad", "w8a32": "w8a32", "w8a8_qad": "w8a8", "w8a8": "w8a8", "int8": "int8"}.get(scheme, "fp32")
 
 
 def _ort_version() -> str:
@@ -101,12 +108,12 @@ def detect_language(text: str) -> str:
 class NativeEngine:
     """单个语种模型目录的原生引擎：文本逐字符推入，音频块边算边产出。"""
 
-    def __init__(self, model_dir: Path, num_threads: int = 2, use_int8: bool = True, push_chars: int = 1, lib_path=None):
+    def __init__(self, model_dir: Path, num_threads: int = 2, use_int8: bool = True, push_chars: int = 1, lib_path=None, w8a8: bool = False):
         from bindings.python.aethertts_native import NativeAetherEngine
 
         self.model_dir = Path(model_dir).expanduser().resolve()
         self.engine = NativeAetherEngine(
-            model_dir=str(self.model_dir), use_int8=use_int8, num_threads=num_threads, lib_path=lib_path
+            model_dir=str(self.model_dir), use_int8=use_int8, num_threads=num_threads, lib_path=lib_path, w8a8=w8a8
         )
         self.sample_rate = self.engine.sample_rate
         self.language = self.engine.language
@@ -280,7 +287,10 @@ class SelectableEngine:
 
         self.backends = []
         if backend == "native":
-            self.backends.append({"id": "native", "label": BACKEND_LABELS["native"], "precisions": precs_for("streaming") or ["int8"]})
+            precs = precs_for("streaming") or ["int8"]
+            if any(_w8a8_capable(self.metas[l["id"]], Path(l["dir"])) for l in available):
+                precs.insert(1, "w8a8")  # int8 GEMM：内存更低，输出与 W8A32 不同
+            self.backends.append({"id": "native", "label": BACKEND_LABELS["native"], "precisions": precs})
         for mode in extra_backends:
             if mode == "pytorch":
                 self.backends.append({"id": "pytorch", "label": BACKEND_LABELS["pytorch"], "precisions": ["fp32", "w8a32_qad"]})
@@ -361,7 +371,7 @@ class SelectableEngine:
                     try:
                         engine = NativeEngine(
                             model_dir, num_threads=self.num_threads, use_int8=(precision != "fp32"),
-                            push_chars=self.push_chars, lib_path=self.lib_path,
+                            push_chars=self.push_chars, lib_path=self.lib_path, w8a8=(precision == "w8a8"),
                         )
                     except FileNotFoundError as e:
                         raise RuntimeError(
@@ -394,8 +404,9 @@ def main():
     ap.add_argument("--threads", type=int, default=2, help="CPU 线程数 (默认 2，与嵌入式目标一致).")
     ap.add_argument("--push-chars", type=int, default=1, help="原生后端每次向前端推入的字符数 (1 = 模拟 LLM 逐字流式，默认).")
     ap.add_argument("--lib", default=None, help="libaethertts_c_api 动态库路径 (默认按 bindings/python 的搜索顺序).")
-    ap.add_argument("--precision", default="auto", choices=["auto", "w8a32_qad", "w8a32", "int8", "fp32"],
-                    help="默认精度: auto 优先 W8A32-QAD/W8A32/INT8 否则 FP32 (默认); 也可显式指定.")
+    ap.add_argument("--precision", default="auto", choices=["auto", "w8a32_qad", "w8a32", "int8", "w8a8", "fp32"],
+                    help="默认精度: auto 优先 W8A32-QAD/W8A32/INT8 否则 FP32 (默认); w8a8 = int8 GEMM（内存更低，"
+                         "输出与 W8A32 不同）; 也可显式指定.")
     ap.add_argument("--with-python-ort", action="store_true", help="额外提供纯 Python onnxruntime 后端用于对比（选中时才加载 onnxruntime）.")
     ap.add_argument("--with-pytorch", action="store_true", help="额外提供 PyTorch 后端用于对比（选中时才加载 torch）.")
     ap.add_argument("--pytorch-root", default="./aethertts_exp", help="PyTorch 后端读取的 checkpoint 目录 (runs / vocoder / qad_w8a32).")

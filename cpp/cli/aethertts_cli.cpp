@@ -79,6 +79,8 @@ void PrintUsage(const char* prog) {
             << "  --speed <float>        Speech speed multiplier (default: 1.0)\n"
             << "  --threads <int>        CPU threads (default: 2)\n"
             << "  --w8a32 / --int8       Prefer W8A32 / INT8 quantized models (default)\n"
+            << "  --w8a8                 Run the INT8 weights as W8A8 (int8 GEMM, dynamically quantized\n"
+            << "                         activations): lower memory, output differs from W8A32\n"
             << "  --fp32                 Use FP32 models instead of W8A32 / INT8\n"
             << "  --stream-chars <int>   Simulate LLM streaming by pushing N UTF-8 chars per step (0=all at once)\n"
             << "  --phonemes             Only run the text frontend: print phoneme ids (with lang/boundary) and exit\n";
@@ -107,6 +109,7 @@ int main(int argc, char** argv) {
     else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
     else if (arg == "--fp32") use_int8 = 0;
     else if (arg == "--int8" || arg == "--w8a32") use_int8 = 1;
+    else if (arg == "--w8a8") use_int8 = 2;
     else if (arg == "--stream-chars" && i + 1 < argc) stream_chars = std::stoi(argv[++i]);
     else if (arg == "--phonemes") phonemes_only = true;
     else if (arg == "-h" || arg == "--help") {

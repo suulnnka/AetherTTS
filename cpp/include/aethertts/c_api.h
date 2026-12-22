@@ -29,7 +29,9 @@ typedef struct AetherTtsConfig {
   /* Optional override directory for zh_chars.tsv / zh_words.tsv / en_words.tsv.
      If NULL or empty, defaults to "<model_dir>/lexicon". */
   const char* lexicon_dir;
-  /* 1 = prefer *.int8.onnx (default), 0 = use FP32 *.onnx */
+  /* 0 = use FP32 *.onnx; 1 = prefer *.int8.onnx (default); 2 = run the same INT8 weights as
+     W8A8, i.e. ONNX Runtime's int8 GEMM with dynamically quantized activations (about a third
+     less resident memory, but the output is no longer FP32-equivalent; needs the W8A32 export) */
   int32_t use_int8;
   /* Intra-op CPU threads for ONNX Runtime (default 2 when <= 0) */
   int32_t num_threads;
@@ -75,7 +77,7 @@ AETHERTTS_API void AetherTtsDestroyEngine(AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetSampleRate(const AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetChunkSize(const AetherTtsEngine* engine);
 AETHERTTS_API int32_t AetherTtsGetLookahead(const AetherTtsEngine* engine);
-/* Active quantization scheme: "w8a32_qad", "w8a32", "int8", or "fp32". */
+/* Active quantization scheme: "w8a32_qad", "w8a32", "w8a8_qad", "w8a8", "int8", or "fp32". */
 AETHERTTS_API const char* AetherTtsGetQuantizationScheme(
     const AetherTtsEngine* engine);
 /* Model language from onnx_meta.json: "zh", "en", or "bilingual". */

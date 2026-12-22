@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <utility>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace aethertts {
 namespace {
 
@@ -261,6 +265,14 @@ AetherEngine::AetherEngine(const EngineOptions& opts)
   if (opts.model_dir.empty()) {
     throw std::runtime_error("model_dir must not be empty");
   }
+#if defined(__GLIBC__)
+  // glibc raises its mmap threshold whenever a large mmapped block is freed; after that the
+  // model-loading transients (protobuf buffers, constant-folded weights, graph copies) come
+  // from the brk heap and stay resident once freed. Pin both thresholds so those blocks are
+  // unmapped on free instead. Process-wide; no-op with other libcs.
+  mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+  mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
   fs::path model_dir(opts.model_dir);
   meta_ = LoadModelMeta((model_dir / "onnx_meta.json").string());
 
@@ -280,7 +292,11 @@ AetherEngine::AetherEngine(const EngineOptions& opts)
   bool is_w8a32 = loaded_quant && (meta_.quantization.scheme == "w8a32" ||
                                    EndsWith(text_path, ".w8a32.onnx"));
   if (is_w8a32) {
-    quantization_scheme_ = meta_.quantization.qad ? "w8a32_qad" : "w8a32";
+    if (opts.int8_activations) {
+      quantization_scheme_ = meta_.quantization.qad ? "w8a8_qad" : "w8a8";
+    } else {
+      quantization_scheme_ = meta_.quantization.qad ? "w8a32_qad" : "w8a32";
+    }
   } else if (loaded_quant) {
     quantization_scheme_ = "int8";
   } else {
@@ -292,8 +308,13 @@ AetherEngine::AetherEngine(const EngineOptions& opts)
   sess_opts.SetIntraOpNumThreads(threads);
   sess_opts.SetInterOpNumThreads(1);
   sess_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-  if (is_w8a32) {
+  // ORT's memory-pattern optimization targets static shapes; with the streaming graphs'
+  // dynamic window lengths it only adds session bookkeeping.
+  sess_opts.DisableMemPattern();
+  if (is_w8a32 && !opts.int8_activations) {
     // Enable ORT constant-folding of DequantizeLinear(const_int8) into fused FP32 kernels.
+    // With int8 activations the QDQ handling is left on instead, so ORT keeps the int8
+    // weights and pairs them with DynamicQuantizeLinear + int8 MatMul (W8A8).
     sess_opts.AddConfigEntry("session.disable_quant_qdq", "1");
   }
 

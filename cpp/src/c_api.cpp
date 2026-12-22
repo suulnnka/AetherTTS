@@ -53,6 +53,7 @@ AetherTtsEngine* AetherTtsCreateEngine(const AetherTtsConfig* config) {
       opts.lexicon_dir = config->lexicon_dir;
     }
     opts.use_int8 = (config->use_int8 != 0);
+    opts.int8_activations = (config->use_int8 == 2);
     opts.num_threads = config->num_threads > 0 ? config->num_threads : 2;
     if (config->provider && config->provider[0]) {
       opts.provider = config->provider;
