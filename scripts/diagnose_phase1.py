@@ -733,12 +733,7 @@ def main():
     lookahead = int(ckpt.get("lookahead", 8))
     first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
     sd = ckpt["model"]
-    if "backbone.layers.0.sink_k" in sd:
-        num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2])
-        use_xsa = bool(cfg.get("chunk_use_xsa", True))
-    else:
-        num_sinks = 0
-        use_xsa = bool(cfg.get("chunk_use_xsa", False))
+    num_sinks, use_xsa = lib.chunk_attn_flags_from_ckpt(ckpt)
 
     model = lib.AetherAcousticModel(
         vocab_size=len(ckpt.get("vocab", lib.FRONTEND.vocab)),

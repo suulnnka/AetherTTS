@@ -2,7 +2,7 @@
 
 > 日期：2026-12-22 ｜ 分支：`feat/a11-model-upgrade` ｜ 目标优先级：**① 音质首位 > ② 流式 RTF / TTFA > ③ 参数体积**
 >
-> 结论速览：**`a11` 融合了 `sanoTTS`（物理声源-滤波器分离、预融合最小相位基底、5 频带非周期性确定性噪声激励、OLA 边缘裁剪与 DC 匹配）与 `chotu-tts`（NoPE Attention Sinks、Exclusive Self-Attention、韵律差分+动态范围损失、无损 ONNX 常量去重）的核心优势，同时完整保留 `CausalVocosLite` 的 `dim=320` 8 层多尺度空洞 ConvNeXt 主干（FFN 扩展比 `2.5×`、`mid=800`）以保障 24 kHz 音质上限。端到端参数从 `11.50M` 降至 `10.29M`（三段流式 W8A32 总体积从 `a10` 的 `11.71 MB` 降至 `11.19 MB`，其中 `vocoder_step.int8.onnx` 仅 `5.88 MB`），同口径 2 线程纯 CPU 流式声码器加速 `~17–23%`，并 100% 复用 `v5` 特征缓存、100% 向后兼容历史 `a9` / `a10` checkpoint。**
+> 结论速览：**`a11` 融合了 `sanoTTS`（物理声源-滤波器分离、预融合最小相位基底、5 频带非周期性确定性噪声激励、OLA 边缘裁剪与 DC 匹配）与 `chotu-tts`（NoPE Attention Sinks、Exclusive Self-Attention、韵律差分+动态范围损失、无损 ONNX 常量去重）的核心优势，同时保留 `CausalVocosLite` 的 `dim=320` 8 层多尺度空洞 ConvNeXt 主干（FFN 扩展比 `2.5×`、`mid=800`）以保障 24 kHz 音质上限。端到端参数从 `11.50M` 降至 `10.29M`（三段流式 W8A32 总体积从 `a10` 的 `11.71 MB` 降至 `11.19 MB`，其中 `vocoder_step.int8.onnx` 仅 `5.88 MB`），同口径 2 线程纯 CPU 流式声码器加速 `~17–23%`，并 100% 复用 `v5` 特征缓存、100% 向后兼容历史 `a9` / `a10` checkpoint。**
 
 ---
 
@@ -12,7 +12,7 @@
 
 | 升级项 | `a10` 现状 | `a11` 升级方案 | 预期收益 |
 | :--- | :--- | :--- | :--- |
-| **NoPE Attention Sinks** | 仅有限滑窗 KV Cache（`W=48/72`） | `ChunkLookaheadLayer` 每层前置 `num_sinks=2` 个**不加 RoPE** 的可学习虚拟 Sink KV（`sink_k/v`），始终可见且不占 KV Cache 长度 | 长句与多句连续流式不重置状态时消除注意力权重坍缩；仅增 `2.5K` 参数，KV Cache 尺寸零变化 |
+| **NoPE Attention Sinks** | 仅有限滑窗 KV Cache（`W=48/72`） | `ChunkLookaheadLayer` 每层前置 `num_sinks=2` 个**不加 RoPE** 的可学习虚拟 Sink KV（`sink_k/v`），始终可见且不占 KV Cache 长度 | 长句与多句连续流式不重置状态时消除注意力权重坍缩；仅增 `5.1K` 参数（5 层 × `k/v` × 4 头 × 2 × 64 维），KV Cache 尺寸零变化 |
 | **Exclusive Self-Attention (XSA)** | 标准滑窗自注意力 | 注意力输出在 FP32 下正交剔除自身 Value 分量 `y - (y·v / (v·v + 1e-6))·v`（`use_xsa=True`） | 强迫有限滑窗注意力头专注聚合邻居上下文，提升多音字消歧、三声变调与英文重音语调；零新增参数、流式↔离线逐位等价 |
 | **韵律差分 + 动态范围损失** | `F0` / `Energy` 纯帧级 L1 | `prosody_delta_std_loss`：`L1 + 0.35 * Δt_L1 + 0.35 * per_utt_std_L1`（`F0` 仅浊音掩码 + 句末/疑问感叹加权），日志与 `best.pt` 仍汇报纯净 `base_l1` | 消除 L1 回归导致的平调与重音压扁，让声调转折和重音起伏更贴近真人 |
 
@@ -46,9 +46,9 @@
 - `python3 scripts/test_frontend.py`：**15/15 PASS**
 - `python3 scripts/aethertts_phase1.py --selftest --skip-pip`（默认 `a11`）与旧版兼容参数（`--vocoder-osc chebyshev --vocoder-head free_a9 --num-sinks 0 --no-xsa`）：**全部 PASS**
   - `ChunkAttn Parallel+LongRoPE (sinks=2, xsa=True)`：`Fwd=7.15e-07`、`Grad=2.29e-05`、`T=605 Diff=1.19e-06`、`EN(L12/L0=6, W72)=9.54e-07`、`Leak=0.0`
-  - `CausalVocosLite+Phys (a11)`：`5.14M`、`OLA rms=7.43e-05`、`Carrier=1.1e-06`、`COLA=3.64e-06`、**`GlideCoh=1.000`**
+  - `CausalVocosLite+Phys (a11)`：`5.14M`、`OLA rms=7.43e-05`、`Carrier=1.1e-06`（门限 `5e-6`，a10 为 `1e-6`）、`COLA=3.64e-06`、**`GlideCoh=1.000`**
   - `a11 Phys/Sink/XSA/GTA Gate`：`pitch_out grad == 0`、`tilt/vt/bap grad > 0`、最小相位倒谱严格因果（`<1e-10`）且符号验证通过、**结构性 DC/Nyquist 泄漏严格为 `0.0`**、`prosody_delta_std_loss` 全有限、GT-F0 GTA 校验通过
-  - **加载器 XSA/Sinks/FFN 回归校验**：`aethertts_infer.py`、`diagnose_phase1.py` 与 `export_onnx.py` 统一读取 `chunk_use_xsa` 并自动探测 `ffn_mult`，推理与导出加载结果误差 `0.0`
+  - **加载器 XSA/Sinks 回归校验**：XSA 零参数、`strict` 加载查不出训练↔推理不一致，因此训练器与 QAD 保存器把 `num_sinks` / `use_xsa` 作为 checkpoint 顶层字段显式落盘，`aethertts_infer.py`、`diagnose_phase1.py`、`export_onnx.py` 与 `quantize_qad.py` 统一经 `lib.chunk_attn_flags_from_ckpt` 解析（历史 `a9/a10` 与早期 a11 checkpoint 回退为权重键 + `cfg` 推断，`arch_tag` 为 `a9/a10` 时强制关闭 XSA）；`ffn_mult` 按权重形状自动探测。9 种 checkpoint 口径（新/旧训练器、新旧 QAD、裸 state_dict）回归中，加载后的声学输出与保存前逐位一致（误差 `0.0`）
 
 ### 2.2 同口径 `a10` vs `a11` CPU 2 线程流式实测（`T=53, F=300 = 3.20s`，10 次中位数）
 

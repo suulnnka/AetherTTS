@@ -1962,7 +1962,8 @@ def forward_sum_loss(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_le
     key_inds = torch.arange(T_max + 1, device=device, dtype=torch.long)
     lp = lp.masked_fill(key_inds.view(1, 1, -1) > text_lens.view(B, 1, 1), -1e9)
     log_probs = F.log_softmax(lp, dim=-1).transpose(0, 1)
-    targets = torch.cat([torch.arange(1, int(tl.item()) + 1, device=device, dtype=torch.long) for tl in text_lens])
+    # 单次 GPU->CPU 同步取回全部文本长度：逐句 tl.item() 每步触发 B 次同步并反复排空 GPU 流水线（CPU 侧热点）
+    targets = torch.cat([torch.arange(1, int(tl) + 1, device=device, dtype=torch.long) for tl in text_lens.tolist()])
     return F.ctc_loss(log_probs, targets, mel_lens, text_lens, blank=0, zero_infinity=True)
 
 
@@ -2470,7 +2471,9 @@ class AetherAcousticModel(nn.Module):
         # 二值化损失严格对归一化 log(attn_soft) 求交叉熵（与 NeMo/FastPitch BinLoss 一致，不混入未归一化先验偏置）
         loss_bin = -(attn_hard * attn_logprob_norm * mel_mask[:, :, None]).sum() / mel_mask.sum().clamp(min=1)
         # 二值化退火推迟至 0.30->0.60 且带防坍缩动态熔断：若 dur==1 > 35%，立即关停 loss_bin 绝不强化错误硬路径
-        bin_weight = 0.0 if (step_ratio < 0.30 or dur1_ratio.item() > 0.35) else min(1.0, (step_ratio - 0.30) / 0.30)
+        # 熔断因子留在 GPU 上（0/1 常量张量，在 loss_bin 处相乘），避免每步 dur1_ratio.item() 触发同步；数值与逐项判定完全一致
+        bin_gate = 1.0 - (dur1_ratio > 0.35).float()
+        bin_weight = 0.0 if step_ratio < 0.30 else min(1.0, (step_ratio - 0.30) / 0.30)
 
         # 对 dur_predictor 输入做 0.1x 梯度缩放（防止早期离散 Viterbi 时长噪声冲刷文本主干）
         h_dur_in = h_txt.detach() + 0.1 * (h_txt - h_txt.detach())
@@ -2546,7 +2549,7 @@ class AetherAcousticModel(nn.Module):
             + 0.25 * loss_uv
             + 0.25 * loss_energy
             + 0.50 * loss_align
-            + 0.15 * bin_weight * loss_bin
+            + 0.15 * bin_weight * loss_bin * bin_gate
         )
         bos_ratio = (dur_gt[:, 0].float() / mel_lens.float().clamp(min=1)).mean().detach()
         return {
@@ -2676,6 +2679,22 @@ class AetherAcousticModel(nn.Module):
         m_inf.mel_coarse_out = nn.Identity()
         m_inf.align_aux_head = nn.Identity()
         return m_inf
+
+
+def chunk_attn_flags_from_ckpt(ckpt: dict) -> tuple:
+    """从声学 checkpoint 解析 (num_sinks, use_xsa)，训练器 / PyTorch 推理 / 诊断 / QAD / ONNX 导出共用唯一口径。
+
+    XSA 是零参数的结构开关，strict 加载查不出训练↔推理不一致，因此 a11 起训练器与 QAD 保存器都把 use_xsa
+    作为顶层字段显式落盘并优先读取；仅历史 checkpoint（a9/a10、早期 a11）缺失该字段时才回退推断：
+    Sinks 带权重、strict 加载能兜底，始终按权重键 shape 探测；XSA 只能读 cfg["chunk_use_xsa"]，
+    且 arch_tag 为 a9/a10 时强制关闭——QAD 保存的 cfg 以本模块 CFG 起底、默认带 chunk_use_xsa=True，
+    绝不能据此把 a10 教师误判为开启 XSA。"""
+    sd = ckpt.get("model") if isinstance(ckpt.get("model"), dict) else ckpt
+    num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2]) if "backbone.layers.0.sink_k" in sd else 0
+    if ckpt.get("use_xsa") is not None:
+        return num_sinks, bool(ckpt["use_xsa"])
+    legacy = str(ckpt.get("arch_tag") or "") in ("a9", "a10")
+    return num_sinks, (not legacy) and bool((ckpt.get("cfg") or {}).get("chunk_use_xsa", num_sinks > 0))
 
 
 # ==============================================================================

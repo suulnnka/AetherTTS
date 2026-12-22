@@ -5,7 +5,7 @@
 > **当前阶段：Phase 1 `a11` 下一代模型架构升级与端侧 W8A32 闭环** — 主力 `E3_chunk_attn_C4_L8`（`a11` 架构 / `v5` 特征缓存）
 >
 > - `a8` 解决对齐坍缩；`a9` 实机 2 线程 INT8 流式达成 `TTFA ≈ 27.8 ms` / `RTF ≈ 0.149`；`a10` 完成 `v5` 真清浊音特征、2D Mel 判别器与 48 阶啁啾谐波源升级。
-> - `a11` 坚持「**① 音质首位 > ② 流式 RTF > ③ 参数体积**」，融合 `sanoTTS` 与 `chotu-tts` 最佳实践，在完整保留 `dim=320` 8 层空洞 ConvNeXt 声码器主干的前提下完成全面升级：
+> - `a11` 坚持「**① 音质首位 > ② 流式 RTF > ③ 参数体积**」，融合 `sanoTTS` 与 `chotu-tts` 最佳实践，在保留 `dim=320` 8 层空洞 ConvNeXt 声码器主干（FFN `2.5×`）的前提下完成全面升级：
 >   - **声学（`5.15M`）**：`ChunkLookaheadLayer` 新增 `num_sinks=2` 无位置编码 Attention Sinks + Exclusive Self-Attention (`XSA`)，配合 `F0/Energy` 差分+句内动态范围损失 (`prosody_delta_std_loss`)，长句流式更稳、韵律更有起伏；
 >   - **声码器（`5.14M`）**：`CausalHarmonicSource` 升级为 `O(1)` 闭式全奈奎斯特（`10.8 kHz`）几何级数谐波源 + 动态声门倾斜 `tilt_head`（`pitch_out` 梯度严格隔离）；`StreamingISTFTHead` 升级为物理最小相位基底 + `128` 维精细残差瓶颈 + `5` 频带 `bap` 门控 64 帧 FP16 确定性复白噪/`<3 kHz` 喉音激励库 + 结构性 DC/Nyquist 置零，ConvNeXt FFN 采用紧凑 `2.5×`（`mid=800`）；
 >   - **训练与导出**：声码器 OLA 边缘 `512` 采样点裁剪 + 去 DC 匹配 + Log-RMS 响度锚定 + `50%` 切入 `35%` GT-F0 对齐 GTA + 判别器防塌缩；ONNX 导出支持 SHA-256 常量去重与 W8A32 物理表保护（三段流式 W8A32 总计 **`11.19 MB`** 低于 `a10` 的 `11.71 MB`，其中 `vocoder_step.int8` 仅 **`5.88 MB`**，同口径 2 线程 CPU 声码器流式加速 `17–23%`，QAD 烘焙对齐 `vocoder_SNR = 95.7 dB`），100% 复用 `v5` 特征缓存并兼容历史 `a9/a10` 权重。

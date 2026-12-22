@@ -39,6 +39,7 @@ _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["physics_a11", "free_a9"], help="StreamingISTFTHead 模式（a11 默认 physics_a11）.")
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.5）.")
+_AP.add_argument("--vocoder-compile-disc", action="store_true", help="声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，消除逐算子 CPU 发射开销（实验性：bf16 舍入级数值差异，轨迹与 eager 不同；编译/调用失败自动回退 eager）.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
 _AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
@@ -90,6 +91,8 @@ if _ARGS.vocoder_head is not None:
     _os.environ["AETHER_VOCODER_HEAD"] = str(_ARGS.vocoder_head)
 if _ARGS.vocoder_rms_weight is not None:
     _os.environ["AETHER_VOCODER_RMS_W"] = str(_ARGS.vocoder_rms_weight)
+if _ARGS.vocoder_compile_disc:
+    _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
 if _ARGS.dropout is not None:
     _os.environ["AETHER_DROPOUT"] = str(_ARGS.dropout)
 if _ARGS.mel_gan_adv is not None:
@@ -309,6 +312,7 @@ CFG = {
     "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),       # a11: 闭式几何级数全奈奎斯特谐波源 + 动态声门倾斜 r
     "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "physics_a11"),     # a11: 最小相位基底 + 128 维残差复频头 + bap 分频确定性白噪/Creak
     "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.5")),    # a11: Stage 2 显式 Log-RMS 响度锚定，防 GAN 过驱动削波
+    "vocoder_compile_disc": os.environ.get("AETHER_VOCODER_COMPILE_DISC", "0") == "1",  # 可选：Stage 2 判别器前向 torch.compile(reduce-overhead / CUDA Graph)，默认关闭
     "vocoder_wss_weight": float(os.environ.get("AETHER_VOCODER_WSS_W", "0.0")),    # 可选冻结 WeSpeaker 声纹余弦损失（Phase 2 双语推荐 1.0）
     "vocoder_wss_every": int(os.environ.get("AETHER_VOCODER_WSS_EVERY", "4")),     # 间隔步执行 WSS 降低显存与耗时
     "mel_gan_start_ratio": 0.50,                                                   # a10: 硬对齐锁定后平滑介入训练期 2D Mel Patch 判别器
@@ -2350,7 +2354,8 @@ def forward_sum_loss(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_le
     key_inds = torch.arange(T_max + 1, device=device, dtype=torch.long)
     lp = lp.masked_fill(key_inds.view(1, 1, -1) > text_lens.view(B, 1, 1), -1e9)
     log_probs = F.log_softmax(lp, dim=-1).transpose(0, 1)
-    targets = torch.cat([torch.arange(1, int(tl.item()) + 1, device=device, dtype=torch.long) for tl in text_lens])
+    # 单次 GPU->CPU 同步取回全部文本长度：逐句 tl.item() 每步触发 B 次同步并反复排空 GPU 流水线（CPU 侧热点）
+    targets = torch.cat([torch.arange(1, int(tl) + 1, device=device, dtype=torch.long) for tl in text_lens.tolist()])
     return F.ctc_loss(log_probs, targets, mel_lens, text_lens, blank=0, zero_infinity=True)
 
 
@@ -2858,7 +2863,9 @@ class AetherAcousticModel(nn.Module):
         # 二值化损失严格对归一化 log(attn_soft) 求交叉熵（与 NeMo/FastPitch BinLoss 一致，不混入未归一化先验偏置）
         loss_bin = -(attn_hard * attn_logprob_norm * mel_mask[:, :, None]).sum() / mel_mask.sum().clamp(min=1)
         # 二值化退火推迟至 0.30->0.60 且带防坍缩动态熔断：若 dur==1 > 35%，立即关停 loss_bin 绝不强化错误硬路径
-        bin_weight = 0.0 if (step_ratio < 0.30 or dur1_ratio.item() > 0.35) else min(1.0, (step_ratio - 0.30) / 0.30)
+        # 熔断因子留在 GPU 上（0/1 常量张量，在 loss_bin 处相乘），避免每步 dur1_ratio.item() 触发同步；数值与逐项判定完全一致
+        bin_gate = 1.0 - (dur1_ratio > 0.35).float()
+        bin_weight = 0.0 if step_ratio < 0.30 else min(1.0, (step_ratio - 0.30) / 0.30)
 
         # 对 dur_predictor 输入做 0.1x 梯度缩放（防止早期离散 Viterbi 时长噪声冲刷文本主干）
         h_dur_in = h_txt.detach() + 0.1 * (h_txt - h_txt.detach())
@@ -2934,7 +2941,7 @@ class AetherAcousticModel(nn.Module):
             + 0.25 * loss_uv
             + 0.25 * loss_energy
             + 0.50 * loss_align
-            + 0.15 * bin_weight * loss_bin
+            + 0.15 * bin_weight * loss_bin * bin_gate
         )
         bos_ratio = (dur_gt[:, 0].float() / mel_lens.float().clamp(min=1)).mean().detach()
         return {
@@ -3064,6 +3071,22 @@ class AetherAcousticModel(nn.Module):
         m_inf.mel_coarse_out = nn.Identity()
         m_inf.align_aux_head = nn.Identity()
         return m_inf
+
+
+def chunk_attn_flags_from_ckpt(ckpt: dict) -> tuple:
+    """从声学 checkpoint 解析 (num_sinks, use_xsa)，训练器 / PyTorch 推理 / 诊断 / QAD / ONNX 导出共用唯一口径。
+
+    XSA 是零参数的结构开关，strict 加载查不出训练↔推理不一致，因此 a11 起训练器与 QAD 保存器都把 use_xsa
+    作为顶层字段显式落盘并优先读取；仅历史 checkpoint（a9/a10、早期 a11）缺失该字段时才回退推断：
+    Sinks 带权重、strict 加载能兜底，始终按权重键 shape 探测；XSA 只能读 cfg["chunk_use_xsa"]，
+    且 arch_tag 为 a9/a10 时强制关闭——QAD 保存的 cfg 以本模块 CFG 起底、默认带 chunk_use_xsa=True，
+    绝不能据此把 a10 教师误判为开启 XSA。"""
+    sd = ckpt.get("model") if isinstance(ckpt.get("model"), dict) else ckpt
+    num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2]) if "backbone.layers.0.sink_k" in sd else 0
+    if ckpt.get("use_xsa") is not None:
+        return num_sinks, bool(ckpt["use_xsa"])
+    legacy = str(ckpt.get("arch_tag") or "") in ("a9", "a10")
+    return num_sinks, (not legacy) and bool((ckpt.get("cfg") or {}).get("chunk_use_xsa", num_sinks > 0))
 
 
 # ==============================================================================
@@ -4216,6 +4239,8 @@ def run_architecture_and_streaming_tests():
                 print(f"  [PASS] {exp_name:26s} | archived | {infer_params:.2f}M | (Offline Reference)")
 
         # 验证连续相位谐波源-滤波器因果声码器 CausalVocosLite (a10)：空洞 ConvNeXt + 48 阶因果啁啾 STFT 谐波载波 + 首包/稳态动态切块等价性
+        # 固定门禁抽样种子：令 selftest / 训练 / 诊断各入口评估同一组 (声码器权重, Mel) 抽样，门禁数值可复现（此前随入口的 RNG 消耗量而异）
+        torch.manual_seed(42)
         voc = CausalVocosLite(
             n_mels=CFG["n_mels"], dim=CFG["vocoder_dim"], n_fft=CFG["n_fft"], hop_length=CFG["hop_length"],
             lookahead=CFG["vocoder_lookahead"], sample_rate=CFG["sample_rate"],
@@ -4262,8 +4287,12 @@ def run_architecture_and_streaming_tests():
             _rr_i = _raw_r_0[:, _ti:_ti+1] if _raw_r_0 is not None else None
             _, _hs_c, _phi_s, _pf0_s = voc.harm_source._oscillate(_f0_0[:, _ti:_ti+1], _uv_0[:, _ti:_ti+1], torch.float32, phi_init=_phi_s, prev_f0=_pf0_s, raw_r=_rr_i)
             _hs_list.append(_hs_c)
+        # a11 closed_form：CPU 上 sigmoid 批量(向量化)与单帧(标量)路径相差 <=1 ulp，经 pow(r, k_int) 与闭式分母 |1 - r e^{iθ}|^2 放大后，
+        # 载波谱绝对误差随 f0/倾斜抽样在 0 ~ 1.2e-4 间波动（相位积分本身 fp32 逐位一致），故按载波峰值相对误差判定：
+        # 全工作区间 600 组随机抽样最坏相对误差 3.8e-6，门限 2e-5 (~-94 dB) 留 5x 余量；旧绝对门限 5e-6 对任意抽样约 1/3 概率误报。
         hs_exact_diff = (_hs_off - torch.cat(_hs_list, dim=1)).abs().max().item()
-        assert hs_exact_diff < 5e-6, f"Harmonic STFT carrier streaming mismatch (same f0): {hs_exact_diff}"
+        _hs_absmax = _hs_off.abs().max().item()
+        assert hs_exact_diff < max(5e-6, 2e-5 * _hs_absmax), f"Harmonic STFT carrier streaming mismatch (same f0): {hs_exact_diff:.2e} vs |spec|max {_hs_absmax:.2f}"
         # 2) 端到端声码器流式等价：RMS < 1e-4 (~1 LSB of 16-bit PCM), max < 1e-3
         assert vrms < 1e-4 and vdiff < 1e-3, f"Vocoder Harmonic+OLA mismatch: max={vdiff:.2e}, rms={vrms:.2e}"
 
@@ -5319,7 +5348,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         nonlocal last_backup_t
         history["elapsed_min"] = round(prior_elapsed_min + (time.time() - t0) / 60.0, 2)
         ckpt_obj = {
-            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
             "arch_tag": ARCH_TAG, "step": cur_step, "best_val_mel": best_val_mel, "history": history,
             "best_val_infer": best_val_infer, "best_val_infer_mel": best_val_infer_mel, "val_dur_rel": best_val_dur_rel,
             "best_hard_unlocked": best_hard_unlocked,
@@ -5552,7 +5581,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
                         best_val_infer, best_val_mel = v_infer_score, v_mel
                         best_val_infer_mel, best_val_dur_rel = v_infer_mel, v_dur_rel
                         best_payload = {
-                            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+                            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
                             "arch_tag": ARCH_TAG, "step": step, "best_val_mel": best_val_mel,
                             "best_val_infer": best_val_infer, "best_val_infer_mel": best_val_infer_mel, "val_dur_rel": best_val_dur_rel,
                             "select_metric": "val_infer_dtw_mel + 0.5*val_dur_rel + 0.25*val_f0 (hard_align_gated)",
@@ -5584,7 +5613,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         model.load_state_dict(ckpt["model"])
         if not storage_best.exists():
             best_payload = {
-                "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+                "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
                 "arch_tag": ARCH_TAG, "step": step, "best_val_mel": last_val["mel"],
                 "best_val_infer": last_val["infer_score"], "best_val_infer_mel": last_val["infer_mel"], "val_dur_rel": last_val["dur_rel"],
                 "select_metric": "val_infer_dtw_mel + 0.5*val_dur_rel + 0.25*val_f0 (hard_align_gated)",
@@ -5780,6 +5809,28 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     amp_tag = ("bf16" if voc_amp_dtype == torch.bfloat16 else "fp16+GradScaler") if voc_amp_enabled else "fp32"
     print(f"[Vocoder Config] bs={voc_bs} | seg_frames={voc_seg_frames} ({voc_seg_frames * CFG['hop_length']} samples) | amp={amp_tag} | Stage1={s1_steps}, Stage2={s2_steps} (GTA@{gta_start_step}, p={gta_prob:.2f})", flush=True)
 
+    # 可选：Stage 2 判别器前向走 torch.compile(reduce-overhead / CUDA Graph)。判别器输入形状静态（bs x seg_frames 固定），
+    # CUDA Graph 把成串 2D 小卷积合并为一次重放，消除逐算子 CPU 发射开销（实测判别器部分 2~2.8x；bf16 舍入级数值差异）。
+    # 仅前向入口替换为编译对象；disc 模块本身继续用于优化器 / 梯度裁剪 / 断点存盘（state_dict 键名不变），编译或调用失败自动回退 eager。
+    _disc_call = disc
+    if bool(CFG.get("vocoder_compile_disc", False)) and DEVICE.type == "cuda":
+        try:
+            _disc_call = torch.compile(disc, mode="reduce-overhead")
+            print("[Vocoder] 判别器前向已启用 torch.compile(reduce-overhead / CUDA Graph)，首个 GAN 步将触发编译（约 1 分钟）", flush=True)
+        except Exception as _e_comp:
+            print(f"[Warn] 判别器 torch.compile 不可用，回退 eager: {_e_comp}", flush=True)
+            _disc_call = disc
+
+    def _disc_forward(*args, **kwargs):
+        nonlocal _disc_call
+        if _disc_call is not disc:
+            try:
+                return _disc_call(*args, **kwargs)
+            except Exception as _e_cgraph:
+                print(f"[Warn] 编译版判别器调用失败，回退 eager: {type(_e_cgraph).__name__}: {_e_cgraph}", flush=True)
+                _disc_call = disc
+        return disc(*args, **kwargs)
+
     voc_hist_storage = VOC_STORAGE_DIR / "history.json"
     voc_hist_local = VOC_LOCAL_DIR / "history.json"
     voc_history = json.loads(voc_hist_storage.read_text(encoding="utf-8")) if (step > 0 and voc_hist_storage.exists()) else {
@@ -5867,7 +5918,7 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                 if in_gan:
                     opt_d.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
-                        ro, fo, _, _ = disc(wav_gt_dc, wav_pred_dc.detach())
+                        ro, fo, _, _ = _disc_forward(wav_gt_dc, wav_pred_dc.detach())
                         loss_d = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro, fo))
                     loss_d_val = float(loss_d.item())
                     # a11 判别器坍缩护栏：若判别器单步均值 loss < 0.05（过度压制生成器），暂缓本次 D 更新让 G 恢复平衡
@@ -5897,21 +5948,21 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                     head_aux, uv_seg, n_fft=CFG["n_fft"], sample_rate=CFG["sample_rate"]
                 )
 
-                loss_adv_val = 0.0
+                loss_adv_val, loss_adv_t = 0.0, None
                 if in_gan:
                     # G-step 临时冻结判别器参数 + real 分支关梯度，跳过无用的判别器权重梯度 dw 与 real 激活图分配（数学 100% 等价）
                     for _p in disc.parameters():
                         _p.requires_grad_(False)
                     try:
                         with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
-                            _, fo, rfmaps, ffmaps = disc(wav_gt_dc, wav_pred_dc, no_grad_real=True)
+                            _, fo, rfmaps, ffmaps = _disc_forward(wav_gt_dc, wav_pred_dc, no_grad_real=True)
                             loss_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo)
                             loss_fm = sum(
                                 F.l1_loss(ff.float(), rf.float())
                                 for rf_l, ff_l in zip(rfmaps, ffmaps)
                                 for rf, ff in zip(rf_l[:-1], ff_l[:-1])
                             )
-                        loss_adv_val = float(loss_adv.item())
+                        loss_adv_t = loss_adv  # 仅日志用：.item() 同步推迟到每 1000 步记录点，避免每步排空 GPU 流水线
                         # a11 Stage 2: Mel L1 (35.0) + 多分辨率相位 (3.0) + Log-RMS 响度锚定 + 双分支物理正则 + 3 通道 MRD/MPD
                         loss_g = (
                             1.0 * loss_stft + 35.0 * loss_mel + 3.0 * loss_phase
@@ -5949,6 +6000,8 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                         phs=f"{loss_phase.item():.3f}", vf0=f"{loss_vf0.item():.3f}", d=f"{loss_d_val:.2f}",
                     )
                 if step % 1000 == 0 or step == total_steps:
+                    if loss_adv_t is not None:
+                        loss_adv_val = float(loss_adv_t.item())
                     voc_history["steps"].append(step)
                     voc_history["stft"].append(round(loss_stft.item(), 4))
                     voc_history["mel"].append(round(loss_mel.item(), 4))

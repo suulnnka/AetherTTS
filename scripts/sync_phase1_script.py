@@ -131,6 +131,7 @@ _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["physics_a11", "free_a9"], help="StreamingISTFTHead 模式（a11 默认 physics_a11）.")
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.5）.")
+_AP.add_argument("--vocoder-compile-disc", action="store_true", help="声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，消除逐算子 CPU 发射开销（实验性：bf16 舍入级数值差异，轨迹与 eager 不同；编译/调用失败自动回退 eager）.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
 _AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
@@ -182,6 +183,8 @@ if _ARGS.vocoder_head is not None:
     _os.environ["AETHER_VOCODER_HEAD"] = str(_ARGS.vocoder_head)
 if _ARGS.vocoder_rms_weight is not None:
     _os.environ["AETHER_VOCODER_RMS_W"] = str(_ARGS.vocoder_rms_weight)
+if _ARGS.vocoder_compile_disc:
+    _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
 if _ARGS.dropout is not None:
     _os.environ["AETHER_DROPOUT"] = str(_ARGS.dropout)
 if _ARGS.mel_gan_adv is not None:

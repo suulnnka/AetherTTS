@@ -812,6 +812,13 @@ def _save_qad_acoustic_ckpt(
             if k not in sd:
                 sd[k] = v.cpu() if torch.is_tensor(v) else v
 
+    # a11 结构开关按 baked student 的真实配置落盘：XSA 零参数、strict 加载查不出不一致，必须显式写顶层字段；
+    # 同时改写 cfg 里以 lib.CFG 起底带入的默认值，避免 a10 教师被下游误判为开启 XSA
+    n_sinks = int(getattr(baked_student, "num_sinks", 0) or 0)
+    use_xsa = bool(getattr(baked_student, "use_xsa", False))
+    cfg = dict(cfg)
+    cfg["chunk_num_sinks"], cfg["chunk_use_xsa"] = n_sinks, use_xsa
+
     payload = {
         "model": sd,
         "cfg": cfg,
@@ -819,8 +826,10 @@ def _save_qad_acoustic_ckpt(
         "vocab": list(vocab),
         "backbone_type": baked_student.backbone_type,
         "lookahead": int(getattr(baked_student.backbone, "lookahead", 8)),
+        "num_sinks": n_sinks,
+        "use_xsa": use_xsa,
         "arch_tag": (orig_ckpt.get("arch_tag") if isinstance(orig_ckpt, dict) else None)
-        or ("a11" if (getattr(baked_student, "num_sinks", 0) > 0 or getattr(baked_student, "use_xsa", False)) else "a10"),
+        or ("a11" if (n_sinks > 0 or use_xsa) else "a10"),
         "step": (orig_ckpt.get("step") if isinstance(orig_ckpt, dict) else 0) or 0,
         "inference_only": not any(k.startswith("aligner.") for k in sd),
         "quantization": {
