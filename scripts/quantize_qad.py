@@ -921,15 +921,16 @@ def main():
         cfg["text_lookahead"] = dummy_la
         cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        cfg["chunk_attn_num_sinks"] = int(cfg.get("chunk_attn_num_sinks", 2))
-        cfg["chunk_attn_use_xsa"] = bool(cfg.get("chunk_attn_use_xsa", True))
+        cfg["chunk_num_sinks"] = int(cfg.get("chunk_num_sinks", 2))
+        cfg["chunk_use_xsa"] = bool(cfg.get("chunk_use_xsa", True))
         cfg["vocoder_osc_mode"] = str(cfg.get("vocoder_osc_mode", "closed_form"))
         cfg["vocoder_head_mode"] = str(cfg.get("vocoder_head_mode", "physics_a11"))
+        cfg["vocoder_ffn_mult"] = float(cfg.get("vocoder_ffn_mult", 2.5))
         print(
             f"[Load] --dummy 模式：初始化随机权重 a11 "
             f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, "
-            f"sinks={cfg['chunk_attn_num_sinks']}, xsa={cfg['chunk_attn_use_xsa']}) "
-            f"与 CausalVocosLite (osc={cfg['vocoder_osc_mode']}, head={cfg['vocoder_head_mode']})"
+            f"sinks={cfg['chunk_num_sinks']}, xsa={cfg['chunk_use_xsa']}) "
+            f"与 CausalVocosLite (dim={cfg['vocoder_dim']}, mult={cfg['vocoder_ffn_mult']:g}, osc={cfg['vocoder_osc_mode']}, head={cfg['vocoder_head_mode']})"
         )
         stats = {
             "mel_mean": [-4.5] * cfg["n_mels"],
@@ -948,8 +949,8 @@ def main():
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
                 first_lookahead=dummy_la0,
-                num_sinks=cfg["chunk_attn_num_sinks"],
-                use_xsa=cfg["chunk_attn_use_xsa"],
+                num_sinks=cfg["chunk_num_sinks"],
+                use_xsa=cfg["chunk_use_xsa"],
             ).export_inference_copy().float().eval()
         if args.stage in ("vocoder", "both"):
             teacher_voc = lib.CausalVocosLite(
@@ -963,6 +964,7 @@ def main():
                 use_chirp=bool(cfg.get("vocoder_chirp", True)),
                 osc_mode=cfg["vocoder_osc_mode"],
                 head_mode=cfg["vocoder_head_mode"],
+                ffn_mult=(cfg["vocoder_ffn_mult"] if cfg["vocoder_head_mode"] == "physics_a11" else 3.0),
             ).float().eval()
             teacher_voc.set_mel_stats(
                 np.full(cfg["n_mels"], -4.5, dtype=np.float32),

@@ -77,6 +77,7 @@ CFG = {
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
     "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),
+    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "2.5")),
     "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),
     "vocoder_chirp": True,
     "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),
@@ -125,6 +126,7 @@ _AP.add_argument("--no-xsa", action="store_true", help="关闭 a11 Exclusive Sel
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
+_AP.add_argument("--vocoder-ffn-mult", type=float, default=None, help="CausalVocosLite ConvNeXt FFN 扩展比（a11 默认 2.5；legacy free_a9 为 3.0）.")
 _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy chebyshev 模式使用的谐波阶数（a11 closed_form 自动覆盖至 0.45*sr）.")
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["physics_a11", "free_a9"], help="StreamingISTFTHead 模式（a11 默认 physics_a11）.")
@@ -170,6 +172,8 @@ if _ARGS.vocoder_lookahead is not None:
     _os.environ["AETHER_VOCODER_LOOKAHEAD"] = str(_ARGS.vocoder_lookahead)
 if _ARGS.vocoder_dim is not None:
     _os.environ["AETHER_VOCODER_DIM"] = str(_ARGS.vocoder_dim)
+if _ARGS.vocoder_ffn_mult is not None:
+    _os.environ["AETHER_VOCODER_FFN_MULT"] = str(_ARGS.vocoder_ffn_mult)
 if _ARGS.vocoder_harmonics is not None:
     _os.environ["AETHER_VOCODER_HARMONICS"] = str(_ARGS.vocoder_harmonics)
 if _ARGS.vocoder_osc is not None:
@@ -264,8 +268,8 @@ def _run_step_profile():
         frame_lookahead=CFG["frame_lookahead"],
         first_lookahead=(CFG.get("text_first_lookahead", la) if bb_type == "chunk_attn" else None),
         effective_fmax=CFG.get("effective_fmax"),
-        num_sinks=CFG["chunk_attn_num_sinks"],
-        use_xsa=CFG["chunk_attn_use_xsa"],
+        num_sinks=int(CFG.get("chunk_num_sinks", 2)),
+        use_xsa=bool(CFG.get("chunk_use_xsa", True)),
     ).to(DEVICE).train()
     opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"])
     pids_all, lids_all, bids_all, tl_all, mels_all, f0_all, e_all, uv_all, ml_all = next(iter(train_loader))

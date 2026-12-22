@@ -230,9 +230,10 @@ class AetherTTS:
         first_la = int(ck.get("first_lookahead", cfg.get("text_first_lookahead", ck["lookahead"])))
         if "backbone.layers.0.sink_k" in ac_sd:
             num_sinks = int(ac_sd["backbone.layers.0.sink_k"].shape[2])
+            use_xsa = bool(cfg.get("chunk_use_xsa", True))
         else:
             num_sinks = 0
-        use_xsa = bool(cfg.get("chunk_attn_use_xsa", False))
+            use_xsa = bool(cfg.get("chunk_use_xsa", False))
         self.acoustic = lib.AetherAcousticModel(
             vocab_size=len(ck["vocab"]), backbone_type=ck["backbone_type"], d_model=cfg["d_model"],
             n_mels=cfg["n_mels"], k_left=cfg["k_left"], lookahead=ck["lookahead"],
@@ -253,6 +254,12 @@ class AetherTTS:
         voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
         osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
         head_mode = "physics_a11" if "head.vt_head.weight" in voc_sd else "free_a9"
+        voc_dim = int(voc_sd["norm_in.weight"].shape[0]) if "norm_in.weight" in voc_sd else int(cfg["vocoder_dim"])
+        voc_ffn_mult = (
+            float(voc_sd["blocks.0.pw1.weight"].shape[0]) / float(voc_dim)
+            if "blocks.0.pw1.weight" in voc_sd
+            else (2.5 if head_mode == "physics_a11" else 3.0)
+        )
         is_legacy_a9 = (
             osc_mode != "closed_form"
             and head_mode != "physics_a11"
@@ -261,9 +268,9 @@ class AetherTTS:
         n_harm = 24 if is_legacy_a9 else int(cfg.get("vocoder_n_harmonics", 48))
         use_chirp = False if is_legacy_a9 else bool(cfg.get("vocoder_chirp", True))
         self.vocoder = lib.CausalVocosLite(
-            n_mels=cfg["n_mels"], dim=cfg["vocoder_dim"], n_fft=cfg["n_fft"], hop_length=cfg["hop_length"],
+            n_mels=cfg["n_mels"], dim=voc_dim, n_fft=cfg["n_fft"], hop_length=cfg["hop_length"],
             lookahead=cfg["vocoder_lookahead"], sample_rate=cfg["sample_rate"],
-            n_harmonics=n_harm, use_chirp=use_chirp, osc_mode=osc_mode, head_mode=head_mode,
+            n_harmonics=n_harm, use_chirp=use_chirp, osc_mode=osc_mode, head_mode=head_mode, ffn_mult=voc_ffn_mult,
         )
         self.vocoder.load_state_dict(voc_sd)  # 含 mel_mean / mel_std 缓冲
 

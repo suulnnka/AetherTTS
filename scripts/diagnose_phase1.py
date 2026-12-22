@@ -733,8 +733,12 @@ def main():
     lookahead = int(ckpt.get("lookahead", 8))
     first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
     sd = ckpt["model"]
-    num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2]) if "backbone.layers.0.sink_k" in sd else 0
-    use_xsa = bool(cfg.get("chunk_attn_use_xsa", False))
+    if "backbone.layers.0.sink_k" in sd:
+        num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2])
+        use_xsa = bool(cfg.get("chunk_use_xsa", True))
+    else:
+        num_sinks = 0
+        use_xsa = bool(cfg.get("chunk_use_xsa", False))
 
     model = lib.AetherAcousticModel(
         vocab_size=len(ckpt.get("vocab", lib.FRONTEND.vocab)),
@@ -769,6 +773,12 @@ def main():
         voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
         osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
         head_mode = "physics_a11" if "head.vt_head.weight" in voc_sd else "free_a9"
+        voc_dim = int(voc_sd["norm_in.weight"].shape[0]) if "norm_in.weight" in voc_sd else int(cfg.get("vocoder_dim", 320))
+        voc_ffn_mult = (
+            float(voc_sd["blocks.0.pw1.weight"].shape[0]) / float(voc_dim)
+            if "blocks.0.pw1.weight" in voc_sd
+            else (2.5 if head_mode == "physics_a11" else 3.0)
+        )
         is_legacy_a9 = (
             osc_mode != "closed_form"
             and head_mode != "physics_a11"
@@ -778,7 +788,7 @@ def main():
         use_chirp = False if is_legacy_a9 else bool(cfg.get("vocoder_chirp", True))
         causal_voc = lib.CausalVocosLite(
             n_mels=int(cfg.get("n_mels", 100)),
-            dim=int(cfg.get("vocoder_dim", 320)),
+            dim=voc_dim,
             n_fft=int(cfg.get("n_fft", 1024)),
             hop_length=int(cfg.get("hop_length", 256)),
             lookahead=int(cfg.get("vocoder_lookahead", 4)),
@@ -787,10 +797,11 @@ def main():
             use_chirp=use_chirp,
             osc_mode=osc_mode,
             head_mode=head_mode,
+            ffn_mult=voc_ffn_mult,
         ).to(device)
         causal_voc.load_state_dict(voc_sd, strict=True)
         causal_voc.eval()
-        print(f"[Load] 谐波源因果声码器: {voc_ckpt} (osc={osc_mode}, head={head_mode}, H={n_harm}, chirp={use_chirp})")
+        print(f"[Load] 谐波源因果声码器: {voc_ckpt} (dim={voc_dim}, mult={voc_ffn_mult:g}, osc={osc_mode}, head={head_mode}, H={n_harm}, chirp={use_chirp})")
 
     pretrained_vocos = None
     try:

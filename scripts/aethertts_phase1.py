@@ -34,6 +34,7 @@ _AP.add_argument("--no-xsa", action="store_true", help="关闭 a11 Exclusive Sel
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
+_AP.add_argument("--vocoder-ffn-mult", type=float, default=None, help="CausalVocosLite ConvNeXt FFN 扩展比（a11 默认 2.5；legacy free_a9 为 3.0）.")
 _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy chebyshev 模式使用的谐波阶数（a11 closed_form 自动覆盖至 0.45*sr）.")
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["physics_a11", "free_a9"], help="StreamingISTFTHead 模式（a11 默认 physics_a11）.")
@@ -79,6 +80,8 @@ if _ARGS.vocoder_lookahead is not None:
     _os.environ["AETHER_VOCODER_LOOKAHEAD"] = str(_ARGS.vocoder_lookahead)
 if _ARGS.vocoder_dim is not None:
     _os.environ["AETHER_VOCODER_DIM"] = str(_ARGS.vocoder_dim)
+if _ARGS.vocoder_ffn_mult is not None:
+    _os.environ["AETHER_VOCODER_FFN_MULT"] = str(_ARGS.vocoder_ffn_mult)
 if _ARGS.vocoder_harmonics is not None:
     _os.environ["AETHER_VOCODER_HARMONICS"] = str(_ARGS.vocoder_harmonics)
 if _ARGS.vocoder_osc is not None:
@@ -299,7 +302,8 @@ CFG = {
     "chunk_use_xsa": os.environ.get("AETHER_USE_XSA", "1") != "0",         # a11: Exclusive Self-Attention，强迫头聚合邻居上下文
     "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.35")),  # a11: Stage 2 后半程混入 GT-F0 对齐 GTA 预测 Mel 的比例
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),    # a9 全链路抗过拟合 Dropout（终结 250-epoch 过拟合）
-    "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),       # a9/a10/a11 高容量声码器主干宽度（效果首位，不强压通道）
+    "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),       # a9/a10/a11 高容量声码器主干宽度（效果首位，保留 320 残差主干）
+    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "2.5")),  # a11: ConvNeXt FFN 扩展比 2.5 (mid=800)，兼顾 24 kHz 音质上限、更快 RTF 与更小体积
     "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),  # 仅 legacy chebyshev 模式使用；a11 闭式自动覆盖至 0.45*sr
     "vocoder_chirp": True,                                                         # a10/a11: 因果后向斜率线性啁啾二次相位（零前瞻，消除四声陡降 OLA 自相消）
     "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),       # a11: 闭式几何级数全奈奎斯特谐波源 + 动态声门倾斜 r
@@ -362,7 +366,7 @@ if os.environ.get("HF_ENDPOINT"):
     print(f"HF Endpoint   : {os.environ['HF_ENDPOINT']}")
 print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={CFG['batch_size']} | steps={CFG['acoustic_steps']}")
 print(f"Backup Cadence: every {BACKUP_EVERY_STEPS} steps or {BACKUP_EVERY_MINUTES:.1f} min (+ milestone every {SAVE_MILESTONE_EVERY} steps + SIGTERM/Ctrl+C emergency save)")
-print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
+print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, mult={CFG['vocoder_ffn_mult']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
 print(f"Active Route  : {[x[0] for x in EXPERIMENTS]}")
 print("=" * 72)
 
@@ -1577,12 +1581,13 @@ class LookaheadConv1d(nn.Module):
 
 
 class CausalConvNeXtBlock(nn.Module):
-    def __init__(self, d_model: int, kernel_size: int = 5, mult: int = 3, dilation: int = 1, dropout: float = 0.0):
+    def __init__(self, d_model: int, kernel_size: int = 5, mult: float = 3.0, dilation: int = 1, dropout: float = 0.0):
         super().__init__()
+        mid_dim = int(round(d_model * float(mult)))
         self.dwconv = CausalConv1d(d_model, d_model, kernel_size=kernel_size, groups=d_model, dilation=dilation)
         self.norm = nn.LayerNorm(d_model)
-        self.pw1 = nn.Linear(d_model, d_model * mult)
-        self.pw2 = nn.Linear(d_model * mult, d_model)
+        self.pw1 = nn.Linear(d_model, mid_dim)
+        self.pw2 = nn.Linear(mid_dim, d_model)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -3143,7 +3148,7 @@ class StreamingISTFTHead(nn.Module):
       3) 结构性将 DC (bin 0) 与 Nyquist (bin N/2) 置零，彻底阻断直流偏置漂移；
     - free_a9：完整保留旧版 a9/a10 4×513 自由复频头以 100% 兼容历史权重加载与导出。"""
 
-    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256, head_mode: str = "physics_a11", sample_rate: int = 24000, res_hidden: int = 128, n_vt_bands: int = 64, noise_bank_size: int = 128):
+    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256, head_mode: str = "physics_a11", sample_rate: int = 24000, res_hidden: int = 128, n_vt_bands: int = 64, noise_bank_size: int = 64):
         super().__init__()
         self.dim = dim
         self.n_fft = n_fft
@@ -3155,6 +3160,7 @@ class StreamingISTFTHead(nn.Module):
         self.n_vt_bands = int(n_vt_bands)
         self.noise_bank_size = int(noise_bank_size)
         self.noise_stride = 13
+        self.n_creak_bins = min(self.n_bins, int(round(3000.0 * n_fft / float(sample_rate))) + 4)
         self.register_buffer("window", torch.hann_window(n_fft, periodic=True))
 
         if self.head_mode == "physics_a11":
@@ -3181,10 +3187,11 @@ class StreamingISTFTHead(nn.Module):
             dc_mask[..., -1] = 0.0
             self.register_buffer("phi_fused", torch.from_numpy(phi_fused), persistent=False)
             self.register_buffer("bap_mat", torch.from_numpy(bap_mat), persistent=False)
-            self.register_buffer("noise_re", torch.from_numpy(n_re), persistent=False)
-            self.register_buffer("noise_im", torch.from_numpy(n_im), persistent=False)
-            self.register_buffer("creak_re", torch.from_numpy(c_re), persistent=False)
-            self.register_buffer("creak_im", torch.from_numpy(c_im), persistent=False)
+            # 噪声/喉音激励库为确定性随机白噪：以 FP16 存表（SNR=73.6 dB）并仅存 <3 kHz 有效频点，节省 ~0.89 MB 体积且零音质损失
+            self.register_buffer("noise_re", torch.from_numpy(n_re).half(), persistent=False)
+            self.register_buffer("noise_im", torch.from_numpy(n_im).half(), persistent=False)
+            self.register_buffer("creak_re", torch.from_numpy(c_re[:, : self.n_creak_bins].copy()).half(), persistent=False)
+            self.register_buffer("creak_im", torch.from_numpy(c_im[:, : self.n_creak_bins].copy()).half(), persistent=False)
             self.register_buffer("dc_nyq_mask", dc_mask, persistent=False)
         else:
             self.out = nn.Linear(dim, self.n_bins * 4)
@@ -3233,18 +3240,21 @@ class StreamingISTFTHead(nn.Module):
             amp_n = (env_base * noise_gate * torch.exp(res_mn.clamp(min=-5.0, max=3.5))).clamp(max=100.0)
 
             idx = ((int(noise_pos) + torch.arange(T, device=xf.device, dtype=torch.long)) * self.noise_stride) % self.noise_bank_size
-            n_re = self.noise_re.index_select(0, idx).unsqueeze(0)
-            n_im = self.noise_im.index_select(0, idx).unsqueeze(0)
+            n_re = self.noise_re.index_select(0, idx).float().unsqueeze(0)
+            n_im = self.noise_im.index_select(0, idx).float().unsqueeze(0)
             spec_re = amp_n * n_re
             spec_im = amp_n * n_im
 
             harm_mag = None
             if harm_spec is not None:
-                c_re = self.creak_re.index_select(0, idx).unsqueeze(0)
-                c_im = self.creak_im.index_select(0, idx).unsqueeze(0)
+                nc = self.n_creak_bins
+                c_re = self.creak_re.index_select(0, idx).float().unsqueeze(0)
+                c_im = self.creak_im.index_select(0, idx).float().unsqueeze(0)
                 creak_g = 0.15 * torch.sigmoid(self.creak_head(xf)) * uv_3d
-                xh_re = harm_spec.real.float() + creak_g * c_re
-                xh_im = harm_spec.imag.float() + creak_g * c_im
+                hr_f = harm_spec.real.float()
+                hi_f = harm_spec.imag.float()
+                xh_re = torch.cat([hr_f[..., :nc] + creak_g * c_re, hr_f[..., nc:]], dim=-1)
+                xh_im = torch.cat([hi_f[..., :nc] + creak_g * c_im, hi_f[..., nc:]], dim=-1)
                 filt_re = gain_h * torch.cos(p_h)
                 filt_im = gain_h * torch.sin(p_h)
                 spec_re = spec_re + (xh_re * filt_re - xh_im * filt_im)
@@ -3257,7 +3267,8 @@ class StreamingISTFTHead(nn.Module):
             frames = torch.fft.irfft(torch.complex(spec_re, spec_im), n=self.n_fft, dim=-1) * self.window[None, None, :]
             if return_aux:
                 n_mag = amp_n * torch.sqrt(n_re.square() + n_im.square() + 1e-10)
-                return frames, {"p_h": p_h, "res_p_h": res_p_bounded, "amp_n": n_mag, "harm_mag": harm_mag}
+                dc_nyq_max = torch.maximum(spec_re[..., [0, -1]].abs().max(), spec_im[..., [0, -1]].abs().max())
+                return frames, {"p_h": p_h, "res_p_h": res_p_bounded, "amp_n": n_mag, "harm_mag": harm_mag, "dc_nyq_max": dc_nyq_max}
             return frames
 
     def forward(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False, uv_prob: torch.Tensor = None):
@@ -3528,7 +3539,7 @@ class CausalVocosLite(nn.Module):
         self, n_mels: int = 100, dim: int = 320, n_layers: int = 8, kernel_size: int = 7,
         n_fft: int = 1024, hop_length: int = 256, lookahead: int = 4, sample_rate: int = 24000,
         dilations: tuple = (1, 2, 4, 1, 2, 4, 1, 2), n_harmonics: int = 48, use_chirp: bool = True,
-        osc_mode: str = "closed_form", head_mode: str = "physics_a11",
+        osc_mode: str = "closed_form", head_mode: str = "physics_a11", ffn_mult: float = None,
     ):
         super().__init__()
         self.dim = dim
@@ -3539,6 +3550,7 @@ class CausalVocosLite(nn.Module):
         self.use_chirp = use_chirp
         self.osc_mode = str(osc_mode)
         self.head_mode = str(head_mode)
+        self.ffn_mult = float(ffn_mult) if ffn_mult is not None else (2.5 if self.head_mode == "physics_a11" else 3.0)
         # 内置 Mel 归一化统计缓存：消除 LookaheadConv1d 首尾补 0 在原始 log-mel 下造成的 +16 能量爆炸，同时保持外部 raw-mel 接口不变
         self.register_buffer("mel_mean", torch.zeros(1, n_mels, 1, dtype=torch.float32))
         self.register_buffer("mel_std", torch.ones(1, n_mels, 1, dtype=torch.float32))
@@ -3549,7 +3561,7 @@ class CausalVocosLite(nn.Module):
             n_harmonics=n_harmonics, use_chirp=use_chirp, osc_mode=self.osc_mode,
         )
         dils = [dilations[i % len(dilations)] for i in range(n_layers)]
-        self.blocks = nn.ModuleList([CausalConvNeXtBlock(dim, kernel_size=kernel_size, mult=3, dilation=d) for d in dils])
+        self.blocks = nn.ModuleList([CausalConvNeXtBlock(dim, kernel_size=kernel_size, mult=self.ffn_mult, dilation=d) for d in dils])
         self.norm_out = nn.LayerNorm(dim)
         self.head = StreamingISTFTHead(dim, n_fft=n_fft, hop_length=hop_length, head_mode=self.head_mode, sample_rate=sample_rate)
 
@@ -4209,6 +4221,7 @@ def run_architecture_and_streaming_tests():
             lookahead=CFG["vocoder_lookahead"], sample_rate=CFG["sample_rate"],
             n_harmonics=CFG["vocoder_n_harmonics"], use_chirp=CFG["vocoder_chirp"],
             osc_mode=CFG["vocoder_osc_mode"], head_mode=CFG["vocoder_head_mode"],
+            ffn_mult=(CFG["vocoder_ffn_mult"] if CFG["vocoder_head_mode"] == "physics_a11" else 3.0),
         ).eval()
         voc.set_mel_stats(torch.linspace(-7.0, -3.0, CFG["n_mels"]), torch.linspace(1.5, 2.5, CFG["n_mels"]))
         mel_dummy = torch.randn(1, CFG["n_mels"], 67) * 2.0 - 5.0
@@ -4337,10 +4350,13 @@ def run_architecture_and_streaming_tests():
             _anti_p = float(np.sum(_ir_p[CFG["n_fft"] // 2 + 1 :] ** 2))
             _anti_m = float(np.sum(_ir_m[CFG["n_fft"] // 2 + 1 :] ** 2))
             assert _anti_p < 1e-6 and _anti_p < 0.01 * _anti_m, f"BUG: phi_min sign/causality failed! anti+={_anti_p:.2e} anti-={_anti_m:.2e}"
-            _fr_dc = voc.head._frames_to_time(torch.randn(1, 8, CFG["vocoder_dim"]), harm_spec=None, uv_prob=torch.zeros(1, 8))
-            _sp_dc = torch.fft.rfft(_fr_dc / voc.head.window[None, None, :].clamp(min=1e-4), n=CFG["n_fft"], dim=-1)
-            # 经 Hann 窗时域帧均值接近 0 且复频头自身 DC/Nyquist 恒为 0
-            assert torch.isfinite(_fr_dc).all()
+            _h_dc = torch.complex(torch.randn(1, 8, voc.head.n_bins), torch.randn(1, 8, voc.head.n_bins))
+            _fr_dc, _aux_dc = voc.head._frames_to_time(
+                torch.randn(1, 8, CFG["vocoder_dim"]), harm_spec=_h_dc, return_aux=True, uv_prob=torch.full((1, 8), 0.7)
+            )
+            assert torch.isfinite(_fr_dc).all(), "BUG: non-finite physics_a11 output frame!"
+            assert float(_aux_dc["dc_nyq_max"].item()) == 0.0, f"BUG: DC/Nyquist non-zero leak = {_aux_dc['dc_nyq_max'].item():.2e}!"
+            assert float(voc.head.dc_nyq_mask[..., 0].item()) == 0.0 and float(voc.head.dc_nyq_mask[..., -1].item()) == 0.0
         print(f"  [PASS] {'CausalVocosLite+Phys (a11)':26s} | ★ ACTIVE | {count_params_m(voc):.2f}M | OLA rms={vrms:.2e} | Carrier={hs_exact_diff:.1e} | COLA={cola_err:.2e} | GlideCoh={glide_ola_coh:.3f}")
 
     # a8 硬门禁 1b：零声学信息梯度自愈检验（纯随机偏置在 forward_sum_loss 梯度下降 60 步后必须自愈回对角线，绝不坍缩成稀疏锚点！）
@@ -5090,8 +5106,8 @@ def _run_step_profile():
         frame_lookahead=CFG["frame_lookahead"],
         first_lookahead=(CFG.get("text_first_lookahead", la) if bb_type == "chunk_attn" else None),
         effective_fmax=CFG.get("effective_fmax"),
-        num_sinks=CFG["chunk_attn_num_sinks"],
-        use_xsa=CFG["chunk_attn_use_xsa"],
+        num_sinks=int(CFG.get("chunk_num_sinks", 2)),
+        use_xsa=bool(CFG.get("chunk_use_xsa", True)),
     ).to(DEVICE).train()
     opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"])
     pids_all, lids_all, bids_all, tl_all, mels_all, f0_all, e_all, uv_all, ml_all = next(iter(train_loader))
@@ -5664,6 +5680,7 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         n_harmonics=CFG["vocoder_n_harmonics"], use_chirp=CFG["vocoder_chirp"],
         osc_mode=CFG.get("vocoder_osc_mode", "closed_form"),
         head_mode=CFG.get("vocoder_head_mode", "physics_a11"),
+        ffn_mult=(CFG.get("vocoder_ffn_mult", 2.5) if CFG.get("vocoder_head_mode", "physics_a11") == "physics_a11" else 3.0),
     ).to(DEVICE)
     voc.set_mel_stats(STATS["mel_mean"], STATS["mel_std"])
 

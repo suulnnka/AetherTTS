@@ -270,6 +270,11 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
     embed_k = int(sd["embed.conv.weight"].shape[-1]) if "embed.conv.weight" in sd else (kernel_size + int(cfg.get("vocoder_lookahead", 4)))
     lookahead = embed_k - kernel_size
     n_layers = sum(1 for k in sd if k.startswith("blocks.") and k.endswith(".norm.weight")) or 8
+    ffn_mult = (
+        float(sd["blocks.0.pw1.weight"].shape[0]) / float(dim)
+        if "blocks.0.pw1.weight" in sd
+        else (2.5 if is_physics_a11 else 3.0)
+    )
 
     # 自动识别 a9 (24 阶常频) vs a10 (48 阶啁啾) vs a11 (闭式全奈奎斯特 + 物理头)
     arch_hint = (raw.get("arch_tag") if isinstance(raw, dict) else None) or ""
@@ -298,6 +303,7 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
         use_chirp=use_chirp,
         osc_mode=osc_mode,
         head_mode=head_mode,
+        ffn_mult=ffn_mult,
     )
     voc.load_state_dict(sd, strict=True)
     voc._aethertts_quant_meta = raw.get("quantization") if isinstance(raw, dict) else None
@@ -752,16 +758,21 @@ def _istft_head_frames_onnx(
     n_bank = int(head.noise_bank_size)
     raw_idx = pos_seq * int(head.noise_stride)
     idx = raw_idx - (raw_idx // n_bank) * n_bank
-    n_re = head.noise_re.index_select(0, idx).unsqueeze(0)
-    n_im = head.noise_im.index_select(0, idx).unsqueeze(0)
+    n_re = head.noise_re.index_select(0, idx).float().unsqueeze(0)
+    n_im = head.noise_im.index_select(0, idx).float().unsqueeze(0)
     spec_re = amp_n * n_re
     spec_im = amp_n * n_im
 
-    c_re = head.creak_re.index_select(0, idx).unsqueeze(0)
-    c_im = head.creak_im.index_select(0, idx).unsqueeze(0)
+    nc = int(getattr(head, "n_creak_bins", nb))
+    c_re = head.creak_re.index_select(0, idx).float().unsqueeze(0)
+    c_im = head.creak_im.index_select(0, idx).float().unsqueeze(0)
     creak_g = 0.15 * torch.sigmoid(head.creak_head(xf)) * uv_3d
-    xh_re = harm_re + creak_g * c_re
-    xh_im = harm_im + creak_g * c_im
+    if nc < nb:
+        xh_re = torch.cat([harm_re[..., :nc] + creak_g * c_re, harm_re[..., nc:]], dim=-1)
+        xh_im = torch.cat([harm_im[..., :nc] + creak_g * c_im, harm_im[..., nc:]], dim=-1)
+    else:
+        xh_re = harm_re + creak_g * c_re
+        xh_im = harm_im + creak_g * c_im
     filt_re = gain_h * torch.cos(p_h)
     filt_im = gain_h * torch.sin(p_h)
 
@@ -1554,15 +1565,17 @@ def main():
         cfg["text_lookahead"] = dummy_la
         cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        cfg["chunk_attn_num_sinks"] = dummy_sinks
-        cfg["chunk_attn_use_xsa"] = dummy_xsa
+        cfg["chunk_num_sinks"] = dummy_sinks
+        cfg["chunk_use_xsa"] = dummy_xsa
         cfg["vocoder_osc_mode"] = args.dummy_vocoder_osc
         cfg["vocoder_head_mode"] = args.dummy_vocoder_head
+        dummy_ffn_mult = float(cfg.get("vocoder_ffn_mult", 2.5)) if args.dummy_vocoder_head == "physics_a11" else 3.0
+        cfg["vocoder_ffn_mult"] = dummy_ffn_mult
         ver_tag = "a11" if (dummy_sinks > 0 or dummy_xsa or args.dummy_vocoder_osc == "closed_form" or args.dummy_vocoder_head == "physics_a11") else "a10"
         print(
             f"[Load] --dummy 模式：初始化随机权重 AetherTTS {ver_tag} "
             f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, sinks={dummy_sinks}, xsa={dummy_xsa}) "
-            f"与 CausalVocosLite (osc={args.dummy_vocoder_osc}, head={args.dummy_vocoder_head})"
+            f"与 CausalVocosLite (dim={cfg['vocoder_dim']}, mult={dummy_ffn_mult:g}, osc={args.dummy_vocoder_osc}, head={args.dummy_vocoder_head})"
         )
         if not args.no_acoustic:
             acoustic_model = lib.AetherAcousticModel(
@@ -1592,6 +1605,7 @@ def main():
                 use_chirp=bool(cfg.get("vocoder_chirp", True)),
                 osc_mode=args.dummy_vocoder_osc,
                 head_mode=args.dummy_vocoder_head,
+                ffn_mult=dummy_ffn_mult,
             ).float().eval()
             vocoder_model.set_mel_stats(np.full(cfg["n_mels"], -4.5, dtype=np.float32), np.full(cfg["n_mels"], 2.2, dtype=np.float32))
         stats = {
