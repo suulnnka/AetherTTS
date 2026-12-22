@@ -124,9 +124,11 @@ def find_acoustic_ckpt(
         if not model_name or model_name == "auto":
             pref = "E3_chunk_attn_C4_L12_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
             patterns = (
+                f"{pref}_{dataset}_{profile}_a11*",
                 f"{pref}_{dataset}_{profile}_a10*",
                 f"{pref}_{dataset}_{profile}_a9*",
                 f"{pref}_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a11*",
                 f"E3_chunk_attn*_{dataset}_{profile}_a10*",
                 f"E3_chunk_attn*_{dataset}_{profile}_a9*",
                 f"E3_chunk_attn*_{dataset}_{profile}_*",
@@ -136,6 +138,7 @@ def find_acoustic_ckpt(
             )
         else:
             patterns = (
+                f"{model_name}_{dataset}_{profile}_a11*",
                 f"{model_name}_{dataset}_{profile}_a10*",
                 f"{model_name}_{dataset}_{profile}_a9*",
                 f"{model_name}_{dataset}_{profile}_*",
@@ -178,6 +181,7 @@ def find_vocoder_ckpt(
         return None
     cands = []
     for pat in (
+        f"causal_vocos_lite_{dataset}_{profile}_a11*",
         f"causal_vocos_lite_{dataset}_{profile}_a10*",
         f"causal_vocos_lite_{dataset}_{profile}_a9*",
         f"causal_vocos_lite_{dataset}_{profile}_*",
@@ -202,6 +206,15 @@ def load_acoustic_model(ckpt_path: Path):
     bb_type = ckpt.get("backbone_type", "chunk_attn")
     lookahead = int(ckpt.get("lookahead", 8))
     first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
+    state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+
+    # 自动识别 a11 (NoPE Sinks + XSA) vs 历史 a9/a10 权重，100% 向后兼容
+    if "backbone.layers.0.sink_k" in state_dict:
+        num_sinks = int(state_dict["backbone.layers.0.sink_k"].shape[2])
+        use_xsa = bool(cfg.get("chunk_use_xsa", True))
+    else:
+        num_sinks = 0
+        use_xsa = bool(cfg.get("chunk_use_xsa", False))
 
     model = lib.AetherAcousticModel(
         vocab_size=len(vocab),
@@ -216,8 +229,9 @@ def load_acoustic_model(ckpt_path: Path):
         dropout=float(cfg.get("dropout_acoustic", 0.0)),
         first_lookahead=first_lookahead,
         effective_fmax=cfg.get("effective_fmax"),
+        num_sinks=num_sinks,
+        use_xsa=use_xsa,
     )
-    state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
     is_inference_only = (
         (isinstance(ckpt, dict) and bool(ckpt.get("inference_only", False)))
         or not any(k.startswith("aligner.") for k in state_dict)
@@ -239,20 +253,28 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
     raw = torch.load(voc_ckpt_path, map_location="cpu", weights_only=False)
     sd = raw["voc"] if isinstance(raw, dict) and "voc" in raw else raw
 
-    # 直接从权重形状自动推断 dim / lookahead / n_layers / n_mels，防止 cfg 缺失或不匹配
+    # 直接从权重形状与键名自动推断 a9 / a10 / a11 架构，100% 兼容历史权重
     n_mels = int(sd["mel_mean"].shape[1]) if "mel_mean" in sd else int(cfg.get("n_mels", 100))
     dim = int(sd["norm_in.weight"].shape[0]) if "norm_in.weight" in sd else int(cfg.get("vocoder_dim", 320))
-    n_bins = int(sd["head.out.bias"].shape[0]) // 4 if "head.out.bias" in sd else (int(cfg.get("n_fft", 1024)) // 2 + 1)
+    is_physics_a11 = "head.vt_head.weight" in sd
+    head_mode = "physics_a11" if is_physics_a11 else "free_a9"
+    osc_mode = "closed_form" if "harm_source.tilt_head.weight" in sd else "chebyshev"
+    if is_physics_a11 and "head.res_out.bias" in sd:
+        n_bins = int(sd["head.res_out.bias"].shape[0]) // 3
+    elif "head.out.bias" in sd:
+        n_bins = int(sd["head.out.bias"].shape[0]) // 4
+    else:
+        n_bins = int(cfg.get("n_fft", 1024)) // 2 + 1
     n_fft = (n_bins - 1) * 2
     kernel_size = int(sd["blocks.0.dwconv.conv.weight"].shape[-1]) if "blocks.0.dwconv.conv.weight" in sd else 7
     embed_k = int(sd["embed.conv.weight"].shape[-1]) if "embed.conv.weight" in sd else (kernel_size + int(cfg.get("vocoder_lookahead", 4)))
     lookahead = embed_k - kernel_size
     n_layers = sum(1 for k in sd if k.startswith("blocks.") and k.endswith(".norm.weight")) or 8
 
-    # 自动识别 a9 (24 阶常频) vs a10 (48 阶因果线性啁啾)，保证旧权重 100% 兼容导出
+    # 自动识别 a9 (24 阶常频) vs a10 (48 阶啁啾) vs a11 (闭式全奈奎斯特 + 物理头)
     arch_hint = (raw.get("arch_tag") if isinstance(raw, dict) else None) or ""
     dir_hint = voc_ckpt_path.parent.name.lower()
-    is_legacy_a9 = (arch_hint == "a9") or ("_a9" in dir_hint and "_a10" not in dir_hint)
+    is_legacy_a9 = (not is_physics_a11) and ((arch_hint == "a9") or ("_a9" in dir_hint and "_a10" not in dir_hint and "_a11" not in dir_hint))
     if "vocoder_n_harmonics" in cfg and not is_legacy_a9:
         n_harmonics = int(cfg["vocoder_n_harmonics"])
         use_chirp = bool(cfg.get("vocoder_chirp", True))
@@ -274,6 +296,8 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
         sample_rate=int(cfg.get("sample_rate", 24000)),
         n_harmonics=n_harmonics,
         use_chirp=use_chirp,
+        osc_mode=osc_mode,
+        head_mode=head_mode,
     )
     voc.load_state_dict(sd, strict=True)
     voc._aethertts_quant_meta = raw.get("quantization") if isinstance(raw, dict) else None
@@ -287,6 +311,13 @@ def _apply_rope_onnx(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> t
     x1 = x[..., 0::2]
     x2 = x[..., 1::2]
     return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
+
+
+def _xsa_onnx(y: torch.Tensor, v_q: torch.Tensor) -> torch.Tensor:
+    """a11 Exclusive Self-Attention (XSA) 纯标准 ONNX FP32 正交去自环投影。"""
+    yf, vf = y.float(), v_q.float()
+    v_norm_sq = (vf * vf).sum(dim=-1, keepdim=True) + 1e-6
+    return (yf - ((yf * vf).sum(dim=-1, keepdim=True) / v_norm_sq) * vf).to(y.dtype)
 
 
 class FrameExpanderONNX(nn.Module):
@@ -429,7 +460,7 @@ class CooleyTukeyFFT1D(nn.Module):
 # 3. 离线两段式 ONNX 包装器：acoustic.onnx + vocoder.onnx
 # ==============================================================================
 class ChunkBackboneOfflineONNX(nn.Module):
-    """用标准 Gather + 显式 Attention 替代 Tensor.unfold 与 SDPA 的 ChunkLookaheadBackbone。"""
+    """用标准 Gather + 显式 Attention 替代 Tensor.unfold 与 SDPA 的 ChunkLookaheadBackbone（支持 a11 NoPE Sinks + XSA）。"""
 
     def __init__(self, backbone: lib.ChunkLookaheadBackbone):
         super().__init__()
@@ -513,10 +544,24 @@ class ChunkBackboneOfflineONNX(nn.Module):
             q_rot = _apply_rope_onnx(q, cos_q, sin_q)
             k_all = _apply_rope_onnx(k_cat_raw, cos_k, sin_k)
 
-            scores = torch.matmul(q_rot, k_all.transpose(-2, -1)) * (1.0 / math.sqrt(float(dh)))
-            scores = torch.where(key_valid.unsqueeze(2).unsqueeze(3), scores, torch.full_like(scores, -1e9))
+            n_sinks = int(getattr(layer, "num_sinks", 0))
+            if n_sinks > 0:
+                sk = layer.sink_k.to(dtype=k_all.dtype).unsqueeze(1).expand(B, N, -1, -1, -1)
+                sv = layer.sink_v.to(dtype=v_all.dtype).unsqueeze(1).expand(B, N, -1, -1, -1)
+                k_attn = torch.cat([sk, k_all], dim=3)
+                v_attn = torch.cat([sv, v_all], dim=3)
+                sink_valid = torch.ones((1, N, n_sinks), dtype=torch.bool, device=x.device)
+                kv_mask = torch.cat([sink_valid, key_valid], dim=2)
+            else:
+                k_attn, v_attn, kv_mask = k_all, v_all, key_valid
+
+            scores = torch.matmul(q_rot, k_attn.transpose(-2, -1)) * (1.0 / math.sqrt(float(dh)))
+            scores = torch.where(kv_mask.unsqueeze(2).unsqueeze(3), scores, torch.full_like(scores, -1e9))
             attn = torch.softmax(scores, dim=-1)
-            out = torch.matmul(attn, v_all).transpose(2, 3).reshape(B, N, q_len, D)
+            out = torch.matmul(attn, v_attn)
+            if bool(getattr(layer, "use_xsa", False)):
+                out = _xsa_onnx(out, v[:, :, :, :q_len, :])
+            out = out.transpose(2, 3).reshape(B, N, q_len, D)
             h_res = h[:, :, :q_len, :] + layer.out_proj(out)
 
             pad_left = layer.conv.dwconv.pad_left
@@ -571,8 +616,9 @@ def _harmonic_oscillate_onnx(
     uv_logit: torch.Tensor,
     phi_init: torch.Tensor = None,
     prev_f0: torch.Tensor = None,
+    raw_r: torch.Tensor = None,
 ):
-    """连续相位切比雪夫 STFT 谐波激励源的纯实数 ONNX 等价实现（a9 24 阶常频 / a10 48 阶因果线性啁啾，float64 梯形积分）。"""
+    """连续相位 STFT 谐波激励源纯实数 ONNX 等价实现（a11 O(1) 闭式几何级数 + 动态声门倾斜 / a9-a10 切比雪夫）。"""
     f0_in = log_f0_pred.float()
     uv_prob = torch.sigmoid(uv_logit.float())
     f0_hz = torch.exp(f0_in.clamp(min=math.log(55.0), max=math.log(620.0))).double()
@@ -600,21 +646,48 @@ def _harmonic_oscillate_onnx(
         phase_raw = phi.unsqueeze(-1) + f0_hz.unsqueeze(-1) * harm.time_offsets
     phase_grid = phase_raw - torch.floor(phase_raw)
     theta = (2.0 * math.pi * phase_grid).to(torch.float32)
-    c1 = torch.cos(theta)
-    c_prev2 = torch.ones_like(c1)
-    c_prev1 = c1
-    s_time = torch.zeros_like(c1)
     f0_f32 = f0_hz.to(torch.float32).unsqueeze(-1)
     nyq_lim = 0.45 * float(harm.sample_rate)
-    for h_ord in range(1, harm.n_harmonics + 1):
-        c_cur = c1 if h_ord == 1 else (2.0 * c1 * c_prev1 - c_prev2)
-        if h_ord > 1:
-            c_prev2, c_prev1 = c_prev1, c_cur
-        if use_chirp:
-            nyq_m = ((nyq_lim - f0_f32 * float(h_ord)) / 500.0).clamp(min=0.0, max=1.0)
+
+    if getattr(harm, "osc_mode", "chebyshev") == "closed_form":
+        k_real = (nyq_lim / f0_f32).clamp(min=1.0)
+        k_int = torch.floor(k_real)
+        k_frac = k_real - k_int
+        k_int_d = k_int.double()
+        pg_k = k_int_d * phase_grid
+        pg_k = pg_k - torch.floor(pg_k)
+        pg_k1 = (k_int_d + 1.0) * phase_grid
+        pg_k1 = pg_k1 - torch.floor(pg_k1)
+        cos_t = torch.cos(theta)
+        cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
+        cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
+        if raw_r is not None:
+            r = 0.55 + 0.41 * torch.sigmoid(raw_r.float() + 1.2)
         else:
-            nyq_m = (f0_f32 * float(h_ord) < nyq_lim).to(torch.float32)
-        s_time = s_time + (harm.harm_amps[h_ord - 1] * nyq_m) * c_cur
+            r = torch.full_like(k_int, 0.55 + 0.41 / (1.0 + math.exp(-1.2)))
+        r2 = r * r
+        rk = torch.pow(r, k_int)
+        rk1 = rk * r
+        rk2 = rk1 * r
+        num = r * cos_t - r2 - rk1 * cos_k1 + rk2 * cos_k
+        denom = 1.0 - 2.0 * r * cos_t + r2
+        s_raw = num / denom + k_frac * rk1 * cos_k1
+        rms = torch.sqrt(0.5 * (r2 * (1.0 - rk * rk) / (1.0 - r2) + (k_frac * k_frac) * (rk1 * rk1)) + 1e-8)
+        s_time = (s_raw / rms) * 0.11
+    else:
+        c1 = torch.cos(theta)
+        c_prev2 = torch.ones_like(c1)
+        c_prev1 = c1
+        s_time = torch.zeros_like(c1)
+        for h_ord in range(1, harm.n_harmonics + 1):
+            c_cur = c1 if h_ord == 1 else (2.0 * c1 * c_prev1 - c_prev2)
+            if h_ord > 1:
+                c_prev2, c_prev1 = c_prev1, c_cur
+            if use_chirp:
+                nyq_m = ((nyq_lim - f0_f32 * float(h_ord)) / 500.0).clamp(min=0.0, max=1.0)
+            else:
+                nyq_m = (f0_f32 * float(h_ord) < nyq_lim).to(torch.float32)
+            s_time = s_time + (harm.harm_amps[h_ord - 1] * nyq_m) * c_cur
 
     harm_re, harm_im = fft.rfft(s_time * harm.hann_win)
     uv_scale = uv_prob.unsqueeze(-1)
@@ -626,7 +699,7 @@ def _harmonic_oscillate_onnx(
     f0_norm = ((f0_in - 5.3) / 0.5).unsqueeze(-1)
     feats = torch.cat([harms, f0_norm, uv_scale], dim=-1)
     harm_in = harm.in_proj(feats)
-    return harm_in, harm_re, harm_im, new_phi, new_prev
+    return harm_in, harm_re, harm_im, new_phi, new_prev, uv_prob
 
 
 def _istft_head_frames_onnx(
@@ -635,19 +708,65 @@ def _istft_head_frames_onnx(
     x: torch.Tensor,
     harm_re: torch.Tensor,
     harm_im: torch.Tensor,
+    uv_prob: torch.Tensor = None,
+    noise_pos: torch.Tensor = None,
 ) -> torch.Tensor:
-    """谐波源-滤波器 + 噪声双分支复频域合成 -> 纯实数 irfft + Hann 窗，输出 [B, F, n_fft]。"""
-    mag_h, p_h, mag_n, p_n = head.out(x.float()).chunk(4, dim=-1)
-    amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
-    spec_re = amp_n * torch.cos(p_n)
-    spec_im = amp_n * torch.sin(p_n)
+    """谐波源-滤波器 + 噪声双分支复频域合成 -> 纯实数 irfft + Hann 窗，输出 [B, F, n_fft]（支持 a11 physics_a11 与 legacy free_a9）。"""
+    xf = x.float()
+    if getattr(head, "head_mode", "free_a9") != "physics_a11":
+        mag_h, p_h, mag_n, p_n = head.out(xf).chunk(4, dim=-1)
+        amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
+        spec_re = amp_n * torch.cos(p_n)
+        spec_im = amp_n * torch.sin(p_n)
 
-    gain_h = torch.exp(mag_h.clamp(min=-8.0, max=4.0))
+        gain_h = torch.exp(mag_h.clamp(min=-8.0, max=4.0))
+        filt_re = gain_h * torch.cos(p_h)
+        filt_im = gain_h * torch.sin(p_h)
+
+        spec_re = spec_re + (harm_re * filt_re - harm_im * filt_im)
+        spec_im = spec_im + (harm_re * filt_im + harm_im * filt_re)
+        return fft.irfft(spec_re, spec_im) * head.window[None, None, :]
+
+    nb = head.n_bins
+    T = xf.shape[1]
+    vt = head.vt_head(xf)
+    vt_proj = torch.matmul(vt, head.phi_fused)
+    base_log_h = vt_proj[..., :nb].clamp(min=-10.0, max=4.0)
+    base_phi_min = vt_proj[..., nb:]
+
+    res_mh, res_ph, res_mn = head.res_out(F.gelu(head.res_bottleneck(xf))).chunk(3, dim=-1)
+    mag_h = (base_log_h + 2.5 * torch.tanh(res_mh * 0.4)).clamp(min=-10.0, max=4.5)
+    gain_h = torch.exp(mag_h)
+    res_p_bounded = (0.5 * math.pi) * torch.tanh(res_ph)
+    p_h = head.min_phase_scale.clamp(min=0.0, max=2.0) * base_phi_min + head.theta_static + res_p_bounded
+
+    bap = 0.02 + 0.98 * torch.sigmoid(head.bap_head(xf))
+    aper = torch.matmul(bap, head.bap_mat).clamp(min=0.02, max=1.0)
+    uv_3d = uv_prob.float().unsqueeze(-1) if uv_prob is not None else torch.full_like(xf[..., :1], 0.5)
+    noise_gate = 1.0 - uv_3d * (1.0 - aper)
+    env_base = torch.exp(base_log_h)
+    amp_n = (env_base * noise_gate * torch.exp(res_mn.clamp(min=-5.0, max=3.5))).clamp(max=100.0)
+
+    t_idx = torch.arange(T, device=xf.device, dtype=torch.long)
+    pos_seq = (noise_pos[0] + t_idx) if noise_pos is not None else t_idx
+    n_bank = int(head.noise_bank_size)
+    raw_idx = pos_seq * int(head.noise_stride)
+    idx = raw_idx - (raw_idx // n_bank) * n_bank
+    n_re = head.noise_re.index_select(0, idx).unsqueeze(0)
+    n_im = head.noise_im.index_select(0, idx).unsqueeze(0)
+    spec_re = amp_n * n_re
+    spec_im = amp_n * n_im
+
+    c_re = head.creak_re.index_select(0, idx).unsqueeze(0)
+    c_im = head.creak_im.index_select(0, idx).unsqueeze(0)
+    creak_g = 0.15 * torch.sigmoid(head.creak_head(xf)) * uv_3d
+    xh_re = harm_re + creak_g * c_re
+    xh_im = harm_im + creak_g * c_im
     filt_re = gain_h * torch.cos(p_h)
     filt_im = gain_h * torch.sin(p_h)
 
-    spec_re = spec_re + (harm_re * filt_re - harm_im * filt_im)
-    spec_im = spec_im + (harm_re * filt_im + harm_im * filt_re)
+    spec_re = (spec_re + (xh_re * filt_re - xh_im * filt_im)) * head.dc_nyq_mask
+    spec_im = (spec_im + (xh_re * filt_im + xh_im * filt_re)) * head.dc_nyq_mask
     return fft.irfft(spec_re, spec_im) * head.window[None, None, :]
 
 
@@ -705,11 +824,16 @@ class VocoderOfflineWrapper(nn.Module):
         p_hid = F.silu(hs.pitch_norm1(hs.pitch_conv1(h.transpose(1, 2)).transpose(1, 2)))
         p_hid = p_hid + F.silu(hs.pitch_norm2(hs.pitch_conv2(p_hid.transpose(1, 2)).transpose(1, 2)))
         p_out = hs.pitch_out(p_hid.float())
-        harm_in, harm_re, harm_im, _, _ = _harmonic_oscillate_onnx(hs, self.fft, p_out[..., 0], p_out[..., 1])
+        raw_r = hs.tilt_head(h.float()) if getattr(hs, "osc_mode", "chebyshev") == "closed_form" else None
+        harm_in, harm_re, harm_im, _, _, uv_prob = _harmonic_oscillate_onnx(
+            hs, self.fft, p_out[..., 0], p_out[..., 1], raw_r=raw_r
+        )
         h = h + harm_in
         for blk in self.voc.blocks:
             h = blk(h)
-        frames = _istft_head_frames_onnx(self.voc.head, self.fft, self.voc.norm_out(h), harm_re, harm_im)
+        frames = _istft_head_frames_onnx(
+            self.voc.head, self.fft, self.voc.norm_out(h), harm_re, harm_im, uv_prob=uv_prob, noise_pos=None
+        )
         return self._ola_offline(frames)
 
 
@@ -787,9 +911,23 @@ class TextStepWrapper(nn.Module):
             q_rot = _apply_rope_onnx(q, cos_q, sin_q)
             k_all = _apply_rope_onnx(k_cat_raw, cos_k, sin_k)
 
-            scores = torch.matmul(q_rot, k_all.transpose(-2, -1)) * (1.0 / math.sqrt(float(dh)))
-            scores = torch.where(key_valid.unsqueeze(1).unsqueeze(2), scores, torch.full_like(scores, -1e9))
-            out = torch.matmul(torch.softmax(scores, dim=-1), v_all).transpose(1, 2).reshape(B, M, D)
+            n_sinks = int(getattr(layer, "num_sinks", 0))
+            if n_sinks > 0:
+                sk = layer.sink_k.to(dtype=k_all.dtype).expand(B, -1, -1, -1)
+                sv = layer.sink_v.to(dtype=v_all.dtype).expand(B, -1, -1, -1)
+                k_attn = torch.cat([sk, k_all], dim=2)
+                v_attn = torch.cat([sv, v_all], dim=2)
+                sink_valid = torch.ones((B, n_sinks), dtype=torch.bool, device=h.device)
+                kv_mask = torch.cat([sink_valid, key_valid], dim=1)
+            else:
+                k_attn, v_attn, kv_mask = k_all, v_all, key_valid
+
+            scores = torch.matmul(q_rot, k_attn.transpose(-2, -1)) * (1.0 / math.sqrt(float(dh)))
+            scores = torch.where(kv_mask.unsqueeze(1).unsqueeze(2), scores, torch.full_like(scores, -1e9))
+            out = torch.matmul(torch.softmax(scores, dim=-1), v_attn)
+            if bool(getattr(layer, "use_xsa", False)):
+                out = _xsa_onnx(out, v)
+            out = out.transpose(1, 2).reshape(B, M, D)
             h_res = h + layer.out_proj(out)
 
             buf = torch.cat([c_st, h_res.transpose(1, 2)], dim=-1)                    # [1, D, pad_left + M]
@@ -904,12 +1042,14 @@ class VocoderStepWrapper(nn.Module):
 
     调用方维护长度至少为 k_left + 1 + lookahead 的 raw log-mel 滑窗（首尾以 mel_mean 填充，
     归一化后精确为 0），输出 [1, n_emit, n_fft] 的加窗时域帧供轻量 OLA 实时拼接 PCM。
+    a11 (physics_a11) 额外在末尾携带 [1] int64 的 noise_pos -> new_noise_pos 确定性噪声库游标。
     """
 
     def __init__(self, voc: lib.CausalVocosLite):
         super().__init__()
         self.voc = voc
         self.fft = CooleyTukeyFFT1D(voc.n_fft)
+        self.use_noise_pos = getattr(voc.head, "head_mode", "free_a9") == "physics_a11"
 
     def forward(
         self,
@@ -918,8 +1058,15 @@ class VocoderStepWrapper(nn.Module):
         harm_conv2_cache: torch.Tensor,
         phi: torch.Tensor,
         prev_f0: torch.Tensor,
-        *block_caches,
+        *rest,
     ):
+        if self.use_noise_pos:
+            block_caches = rest[:-1]
+            noise_pos = rest[-1]
+        else:
+            block_caches = rest
+            noise_pos = None
+
         x = self.voc._norm_input(mel_win)
         h = self.voc.norm_in(self.voc.embed.conv(x).transpose(1, 2))
 
@@ -935,8 +1082,9 @@ class VocoderStepWrapper(nn.Module):
         p_hid = p_hid + F.silu(hs.pitch_norm2(p2))
 
         p_out = hs.pitch_out(p_hid.float())
-        harm_in, harm_re, harm_im, new_phi, new_prev_f0 = _harmonic_oscillate_onnx(
-            hs, self.fft, p_out[..., 0], p_out[..., 1], phi_init=phi, prev_f0=prev_f0
+        raw_r = hs.tilt_head(h.float()) if getattr(hs, "osc_mode", "chebyshev") == "closed_form" else None
+        harm_in, harm_re, harm_im, new_phi, new_prev_f0, uv_prob = _harmonic_oscillate_onnx(
+            hs, self.fft, p_out[..., 0], p_out[..., 1], phi_init=phi, prev_f0=prev_f0, raw_r=raw_r
         )
         h = h + harm_in
 
@@ -947,13 +1095,62 @@ class VocoderStepWrapper(nn.Module):
             h = h + blk.pw2(F.gelu(blk.pw1(blk.norm(y))))
             new_blks.append(buf[:, :, -blk.dwconv.pad_left :])
 
-        time_frames = _istft_head_frames_onnx(self.voc.head, self.fft, self.voc.norm_out(h), harm_re, harm_im)
+        time_frames = _istft_head_frames_onnx(
+            self.voc.head, self.fft, self.voc.norm_out(h), harm_re, harm_im, uv_prob=uv_prob, noise_pos=noise_pos
+        )
+        if self.use_noise_pos:
+            n_bank = int(self.voc.head.noise_bank_size)
+            next_pos = noise_pos + h.shape[1]
+            new_noise_pos = next_pos - (next_pos // n_bank) * n_bank
+            return (time_frames, new_hc1, new_hc2, new_phi, new_prev_f0, *new_blks, new_noise_pos)
         return (time_frames, new_hc1, new_hc2, new_phi, new_prev_f0, *new_blks)
 
 
 # ==============================================================================
 # 5. 跨版本 ONNX 导出助手 & 可选动态 INT8 量化
 # ==============================================================================
+def _dedup_and_clean_onnx(out_path: Path) -> int:
+    """无损 ONNX 图清理：SHA-256 重复常量 initializer 去重 + 清除冗余 doc_string / value_info。"""
+    import hashlib
+    import onnx
+
+    model = onnx.load(str(out_path))
+    g = model.graph
+    out_names = {o.name for o in g.output}
+    seen = {}
+    rename = {}
+    keep_inits = []
+    for init in g.initializer:
+        if init.name in out_names:
+            keep_inits.append(init)
+            continue
+        raw = init.raw_data if init.raw_data else init.SerializeToString()
+        h = hashlib.sha256()
+        h.update(f"{init.data_type}:{list(init.dims)}:".encode("ascii"))
+        h.update(raw)
+        key = h.digest()
+        if key in seen:
+            rename[init.name] = seen[key]
+        else:
+            seen[key] = init.name
+            keep_inits.append(init)
+    n_dedup = len(rename)
+    if n_dedup > 0:
+        for node in g.node:
+            for i, inp in enumerate(node.input):
+                if inp in rename:
+                    node.input[i] = rename[inp]
+        del g.initializer[:]
+        g.initializer.extend(keep_inits)
+    model.doc_string = ""
+    g.doc_string = ""
+    for node in g.node:
+        node.doc_string = ""
+    del g.value_info[:]
+    onnx.save(model, str(out_path))
+    return n_dedup
+
+
 def _export_onnx(
     module: nn.Module,
     args: tuple,
@@ -994,15 +1191,18 @@ def _export_onnx(
         warnings.filterwarnings("ignore", message=".*Constant folding - Only steps=1.*")
         torch.onnx.export(module.eval(), args, str(out_path), **kwargs)
 
-    # 仅使用 onnx.checker 做结构完整性校验
+    # 常量去重 + 冗余元信息清理 + onnx.checker 完整性校验
+    n_dedup = 0
     try:
         import onnx
 
+        n_dedup = _dedup_and_clean_onnx(out_path)
         onnx.checker.check_model(str(out_path))
     except ImportError:
         pass
     size_mb = out_path.stat().st_size / (1024 * 1024)
-    print(f"  [Export] {out_path.name:20s} | opset={eff_opset} | {size_mb:6.2f} MB -> {out_path}")
+    dedup_str = f" | dedup={n_dedup}" if n_dedup > 0 else ""
+    print(f"  [Export] {out_path.name:20s} | opset={eff_opset} | {size_mb:6.2f} MB{dedup_str} -> {out_path}")
 
 
 def quantize_onnx_int8(
@@ -1296,7 +1496,11 @@ def main():
     ap.add_argument("--use-qad", action="store_true", help="优先自动发现 <root>/qad_w8a32_<dataset>/ 或 <root>/qad_w8a32/ 下的 QAD 烘焙权重")
     ap.add_argument("--no-acoustic", action="store_true", help="跳过声学模型导出")
     ap.add_argument("--no-vocoder", action="store_true", help="跳过声码器导出")
-    ap.add_argument("--dummy", action="store_true", help="使用随机初始化的 a10 模型导出（用于无权重环境冒烟测试）")
+    ap.add_argument("--dummy", action="store_true", help="使用随机初始化的 a11 模型导出（用于无权重环境冒烟测试）")
+    ap.add_argument("--dummy-num-sinks", type=int, default=2, help="--dummy 模式 Attention Sinks 数（默认 2；设 0 可测旧版 a10）")
+    ap.add_argument("--dummy-no-xsa", action="store_true", help="--dummy 模式关闭 XSA（兼容测旧版 a10）")
+    ap.add_argument("--dummy-vocoder-osc", default="closed_form", choices=["closed_form", "chebyshev"], help="--dummy 模式声码器谐波源（默认 closed_form）")
+    ap.add_argument("--dummy-vocoder-head", default="physics_a11", choices=["physics_a11", "free_a9"], help="--dummy 模式声码器复频头（默认 physics_a11）")
     ap.add_argument("--mode", default="both", choices=["offline", "streaming", "both"], help="导出模式（默认 both）")
     ap.add_argument("--out-dir", default="", help="ONNX 输出目录（留空时 en 默认 ./onnx_export_en，其余默认 ./onnx_export）")
     ap.add_argument("--copy-lexicon", action="store_true", default=True, help="若输出目录缺少 lexicon/，自动从 ./lexicon 复制对应语种词典 TSV")
@@ -1323,7 +1527,7 @@ def main():
         help="旧版兼容参数（空或 w8a32 走默认 W8A32；balanced/compact 回退旧版动态量化）",
     )
     ap.add_argument("--w8a32-min-numel", type=int, default=W8A32_MIN_NUMEL, help="W8A32 最小量化权重元素数（默认 4096）")
-    ap.add_argument("--protect-head", action="store_true", help="W8A32 模式下额外将 head.out / mel_out 保留为 FP32")
+    ap.add_argument("--protect-head", action="store_true", help="W8A32 模式下额外将 head.out / res_out / mel_out 保留为 FP32")
     ap.add_argument("--skip-verify", action="store_true", help="跳过导出后的 ONNX Runtime 数值等价校验")
     args = ap.parse_args()
 
@@ -1345,10 +1549,21 @@ def main():
         dummy_la = int(args.lookahead) if args.lookahead is not None else (12 if eff_lang == "en" else 8)
         dummy_la0 = int(args.first_lookahead) if args.first_lookahead is not None else (min(6, dummy_la) if dummy_la >= 10 else dummy_la)
         dummy_w = int(args.swa_window) if args.swa_window is not None else (72 if eff_lang == "en" else 48)
+        dummy_sinks = int(args.dummy_num_sinks)
+        dummy_xsa = not bool(args.dummy_no_xsa)
         cfg["text_lookahead"] = dummy_la
         cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        print(f"[Load] --dummy 模式：初始化随机权重 AetherTTS a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
+        cfg["chunk_attn_num_sinks"] = dummy_sinks
+        cfg["chunk_attn_use_xsa"] = dummy_xsa
+        cfg["vocoder_osc_mode"] = args.dummy_vocoder_osc
+        cfg["vocoder_head_mode"] = args.dummy_vocoder_head
+        ver_tag = "a11" if (dummy_sinks > 0 or dummy_xsa or args.dummy_vocoder_osc == "closed_form" or args.dummy_vocoder_head == "physics_a11") else "a10"
+        print(
+            f"[Load] --dummy 模式：初始化随机权重 AetherTTS {ver_tag} "
+            f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, sinks={dummy_sinks}, xsa={dummy_xsa}) "
+            f"与 CausalVocosLite (osc={args.dummy_vocoder_osc}, head={args.dummy_vocoder_head})"
+        )
         if not args.no_acoustic:
             acoustic_model = lib.AetherAcousticModel(
                 vocab_size=len(vocab),
@@ -1362,6 +1577,8 @@ def main():
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
                 first_lookahead=dummy_la0,
+                num_sinks=dummy_sinks,
+                use_xsa=dummy_xsa,
             ).export_inference_copy().float().eval()
         if not args.no_vocoder:
             vocoder_model = lib.CausalVocosLite(
@@ -1373,6 +1590,8 @@ def main():
                 sample_rate=cfg["sample_rate"],
                 n_harmonics=int(cfg.get("vocoder_n_harmonics", 48)),
                 use_chirp=bool(cfg.get("vocoder_chirp", True)),
+                osc_mode=args.dummy_vocoder_osc,
+                head_mode=args.dummy_vocoder_head,
             ).float().eval()
             vocoder_model.set_mel_stats(np.full(cfg["n_mels"], -4.5, dtype=np.float32), np.full(cfg["n_mels"], 2.2, dtype=np.float32))
         stats = {
@@ -1389,9 +1608,13 @@ def main():
             ac_qmeta = ckpt.get("quantization") if isinstance(ckpt, dict) else None
             ac_is_qad = bool(isinstance(ac_qmeta, dict) and ac_qmeta.get("qad"))
             q_tag = " [W8A32-QAD]" if ac_is_qad else ""
+            ac_sinks = getattr(acoustic_model, "num_sinks", 0)
+            ac_xsa = getattr(acoustic_model, "use_xsa", False)
             print(
                 f"[Load] 声学权重{q_tag}: {ac_path} | backbone={acoustic_model.backbone_type} "
-                f"(L={acoustic_model.lookahead}, L0={acoustic_model.first_lookahead}, W={acoustic_model.backbone.layers[0].window_size if hasattr(acoustic_model.backbone, 'layers') else '?'}) "
+                f"(L={acoustic_model.lookahead}, L0={acoustic_model.first_lookahead}, "
+                f"W={acoustic_model.backbone.layers[0].window_size if hasattr(acoustic_model.backbone, 'layers') else '?'}, "
+                f"sinks={ac_sinks}, xsa={ac_xsa}) "
                 f"| params={lib.count_params_m(acoustic_model):.2f}M | step={ckpt.get('step')}"
             )
         if not args.no_vocoder:
@@ -1407,6 +1630,7 @@ def main():
                 q_tag = " [W8A32-QAD]" if voc_is_qad else ""
                 print(
                     f"[Load] 声码器权重{q_tag}: {voc_path} | dim={vocoder_model.dim}, lookahead={vocoder_model.lookahead}, "
+                    f"osc={getattr(vocoder_model, 'osc_mode', 'chebyshev')}, head={getattr(vocoder_model, 'head_mode', 'free_a9')}, "
                     f"H={vocoder_model.n_harmonics}, chirp={vocoder_model.use_chirp} | params={lib.count_params_m(vocoder_model):.2f}M"
                 )
         eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
@@ -1599,6 +1823,8 @@ def main():
                 "chunk_size": bb.chunk_size,
                 "lookahead": bb.lookahead,
                 "first_lookahead": bb.first_lookahead,
+                "num_sinks": int(getattr(bb, "num_sinks", 0)),
+                "use_xsa": bool(getattr(bb, "use_xsa", False)),
                 "n_layers": nL,
                 "n_heads": H,
                 "head_dim": dh,
@@ -1620,6 +1846,7 @@ def main():
             hc1_pad = vocoder_model.harm_source.pitch_conv1.pad_left
             hc2_pad = vocoder_model.harm_source.pitch_conv2.pad_left
             blk_pads = [b.dwconv.pad_left for b in vocoder_model.blocks]
+            has_noise_pos = bool(vs_wrap.use_noise_pos)
 
             vs_inputs = [
                 torch.randn(1, n_mels, v_kl + 8 + v_la, dtype=torch.float32),
@@ -1634,6 +1861,10 @@ def main():
                 vs_inputs.append(torch.zeros(1, v_dim, p, dtype=torch.float32))
                 vs_in_names.append(f"block_cache_{i}")
                 vs_out_names.append(f"new_block_cache_{i}")
+            if has_noise_pos:
+                vs_inputs.append(torch.zeros(1, dtype=torch.long))
+                vs_in_names.append("noise_pos")
+                vs_out_names.append("new_noise_pos")
 
             vs_onnx = out_dir / "vocoder_step.onnx"
             _export_onnx(
@@ -1652,6 +1883,10 @@ def main():
                 "dim": v_dim,
                 "k_left": v_kl,
                 "lookahead": v_la,
+                "osc_mode": getattr(vocoder_model, "osc_mode", "chebyshev"),
+                "head_mode": getattr(vocoder_model, "head_mode", "free_a9"),
+                "has_noise_pos": has_noise_pos,
+                "noise_bank_size": int(getattr(vocoder_model.head, "noise_bank_size", 128)),
                 "harm_conv1_pad": hc1_pad,
                 "harm_conv2_pad": hc2_pad,
                 "block_pads": blk_pads,

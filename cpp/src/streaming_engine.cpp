@@ -487,6 +487,10 @@ void AetherStream::Reset(float speed) {
       st.voc_st.emplace("block_cache_" + std::to_string(i),
                         make_f32({1, vc.dim, vc.block_pads[i]}));
     }
+    const auto& vin = engine_.impl().voc_in_names;
+    if (std::find(vin.begin(), vin.end(), "noise_pos") != vin.end()) {
+      st.voc_st.emplace("noise_pos", make_i64({1}, 0));
+    }
     st.mel_ctx.AppendRepeatCol(meta.mel_mean, vc.k_left);
     st.ola = std::make_unique<StreamingOLA>(meta.n_fft, meta.hop_length);
   }

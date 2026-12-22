@@ -37,6 +37,21 @@ W8A32_SENSITIVE_TOKENS = (
     "frame_phase_proj",
     "lang_emb",
     "bound_emb",
+    "sink_k",
+    "sink_v",
+    "tilt_head",
+    "bap_head",
+    "creak_head",
+    "vt_head",
+    "theta_static",
+    "min_phase_scale",
+    "phi_fused",
+    "bap_mat",
+    "noise_re",
+    "noise_im",
+    "creak_re",
+    "creak_im",
+    "dc_nyq_mask",
     "w1_re",
     "w1_im",
     "w2_re",
@@ -50,7 +65,7 @@ W8A32_SENSITIVE_TOKENS = (
     "itw_re",
     "itw_im",
 )
-W8A32_HEAD_TOKENS = ("head.out", "/head/out", "/out/", "mel_out")
+W8A32_HEAD_TOKENS = ("head.out", "/head/out", "res_out", "/out/", "mel_out")
 W8A32_PITCH_TOKENS = ("pitch_conv", "embed.conv", "/embed/conv")
 W8A32_SCALE_MIN = 1e-8
 
@@ -298,13 +313,17 @@ def quantize_onnx_w8a32(
             imp.version = 13
 
     init_map = {t.name: t for t in graph.initializer}
-    # 同时支持某些 dynamo 导出产生的 Constant 权重节点（仅收集 2D+ FLOAT 常量）
+    # 同时支持某些 dynamo 导出产生的具名 Constant 权重节点（排除 legacy 导出的匿名 /Constant_* DSP 查找表与物理基底，
+    # 如 phi_fused / noise_re / creak_re / FFT 旋转因子，确保与 PyTorch QAD 量化集合 100% 严格对齐）
     const_node_map = {}
     for idx, node in enumerate(graph.node):
         if node.op_type == "Constant" and len(node.output) == 1:
+            out_name = node.output[0]
+            if out_name.startswith("/Constant") or out_name.startswith("Constant"):
+                continue
             for a in node.attribute:
                 if a.name == "value" and a.t.data_type == TensorProto.FLOAT:
-                    const_node_map[node.output[0]] = (idx, a.t)
+                    const_node_map[out_name] = (idx, a.t)
 
     # 扫描每个权重张量的消费节点、输出通道轴以及最早出现位置
     # weight_name -> (first_node_idx, axis, consumer_node_names)

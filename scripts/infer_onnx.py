@@ -526,6 +526,9 @@ class AetherONNXStreamingEngine:
             }
             for i, p in enumerate(vc["block_pads"]):
                 voc_st[f"block_cache_{i}"] = np.zeros((1, vd, p), dtype=np.float32)
+            voc_in_names = {inp.name for inp in self.voc_sess.get_inputs()} if self.voc_sess is not None else set()
+            if vc.get("has_noise_pos", False) or ("noise_pos" in voc_in_names):
+                voc_st["noise_pos"] = np.array([0], dtype=np.int64)
         return text_st, frame_st, voc_st
 
     def _run_text_step(self, p_win, l_win, b_win, commit_len: int, speed: float, text_st: dict):

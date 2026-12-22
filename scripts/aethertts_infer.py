@@ -225,16 +225,25 @@ class AetherTTS:
         self.frontend = lib.FRONTEND
         self.acoustic_path, self.arch_tag, self.step = ac_path, ck.get("arch_tag"), ck.get("step")
 
-        # 结构参数全部取自 checkpoint 自带的 cfg，不受 AETHER_* 环境变量影响
+        # 结构参数全部取自 checkpoint 自带的 cfg 与权重键自动探测，不受 AETHER_* 环境变量影响（兼容 a9/a10/a11）
+        ac_sd = ck["model"]
+        first_la = int(ck.get("first_lookahead", cfg.get("text_first_lookahead", ck["lookahead"])))
+        if "backbone.layers.0.sink_k" in ac_sd:
+            num_sinks = int(ac_sd["backbone.layers.0.sink_k"].shape[2])
+        else:
+            num_sinks = 0
+        use_xsa = bool(cfg.get("chunk_attn_use_xsa", False))
         self.acoustic = lib.AetherAcousticModel(
             vocab_size=len(ck["vocab"]), backbone_type=ck["backbone_type"], d_model=cfg["d_model"],
             n_mels=cfg["n_mels"], k_left=cfg["k_left"], lookahead=ck["lookahead"],
             swa_window=cfg["swa_window"], chunk_size=cfg["chunk_attn_size"],
             frame_lookahead=cfg["frame_lookahead"], dropout=cfg["dropout_acoustic"],
+            first_lookahead=first_la, num_sinks=num_sinks, use_xsa=use_xsa,
         )
-        ac_sd = ck["model"]
         if bool(ck.get("inference_only", False)) or not any(k.startswith("aligner.") for k in ac_sd):
             self.acoustic = self.acoustic.export_inference_copy()
+        elif not any(k.startswith("align_aux_head.") for k in ac_sd):
+            self.acoustic.align_aux_head = torch.nn.Identity()
         self.acoustic.load_state_dict(ac_sd, strict=True)
 
         self.vocoder_path = find_vocoder_ckpt(root, ck, vocoder_ckpt, prefer_qad=prefer_qad)
@@ -242,13 +251,19 @@ class AetherTTS:
         voc_arch = voc_raw.get("arch_tag") if isinstance(voc_raw, dict) else None
         voc_qmeta = voc_raw.get("quantization") if isinstance(voc_raw, dict) else None
         voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
-        is_legacy_a9 = (voc_arch == "a9") or (self.arch_tag == "a9") or ("_a9" in self.vocoder_path.parent.name.lower() and "_a10" not in self.vocoder_path.parent.name.lower())
+        osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
+        head_mode = "physics_a11" if "head.vt_head.weight" in voc_sd else "free_a9"
+        is_legacy_a9 = (
+            osc_mode != "closed_form"
+            and head_mode != "physics_a11"
+            and ((voc_arch == "a9") or (self.arch_tag == "a9") or ("_a9" in self.vocoder_path.parent.name.lower() and "_a10" not in self.vocoder_path.parent.name.lower() and "_a11" not in self.vocoder_path.parent.name.lower()))
+        )
         n_harm = 24 if is_legacy_a9 else int(cfg.get("vocoder_n_harmonics", 48))
         use_chirp = False if is_legacy_a9 else bool(cfg.get("vocoder_chirp", True))
         self.vocoder = lib.CausalVocosLite(
             n_mels=cfg["n_mels"], dim=cfg["vocoder_dim"], n_fft=cfg["n_fft"], hop_length=cfg["hop_length"],
             lookahead=cfg["vocoder_lookahead"], sample_rate=cfg["sample_rate"],
-            n_harmonics=n_harm, use_chirp=use_chirp,
+            n_harmonics=n_harm, use_chirp=use_chirp, osc_mode=osc_mode, head_mode=head_mode,
         )
         self.vocoder.load_state_dict(voc_sd)  # 含 mel_mean / mel_std 缓冲
 

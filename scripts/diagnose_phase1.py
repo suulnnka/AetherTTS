@@ -46,9 +46,11 @@ def find_checkpoint(root: Path, model_name: str, profile: str, dataset: str, exp
         if not model_name or model_name == "auto":
             pref = "E3_chunk_attn_C4_L12_W72" if dataset == "ljspeech" else "E3_chunk_attn_C4_L8"
             patterns = (
+                f"{pref}_{dataset}_{profile}_a11*",
                 f"{pref}_{dataset}_{profile}_a10*",
                 f"{pref}_{dataset}_{profile}_a9*",
                 f"{pref}_{dataset}_{profile}_*",
+                f"E3_chunk_attn*_{dataset}_{profile}_a11*",
                 f"E3_chunk_attn*_{dataset}_{profile}_a10*",
                 f"E3_chunk_attn*_{dataset}_{profile}_a9*",
                 f"E3_chunk_attn*_{dataset}_{profile}_*",
@@ -58,6 +60,7 @@ def find_checkpoint(root: Path, model_name: str, profile: str, dataset: str, exp
             )
         else:
             patterns = (
+                f"{model_name}_{dataset}_{profile}_a11*",
                 f"{model_name}_{dataset}_{profile}_a10*",
                 f"{model_name}_{dataset}_{profile}_a9*",
                 f"{model_name}_{dataset}_{profile}_a8*",
@@ -86,7 +89,8 @@ def find_vocoder_ckpt(root: Path, profile: str, dataset: str, explicit: str = ""
     if not voc_dir.exists():
         return None
     cands = (
-        sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a10*"))
+        sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a11*"))
+        or sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a10*"))
         or sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a9*"))
         or sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a8*"))
         or sorted(voc_dir.glob(f"causal_vocos_lite_{dataset}_{profile}_a7*"))
@@ -474,6 +478,56 @@ def section_e_link_isolation(
             and rms[f] < 0.35 * min(max(rms[f - 2], rms[f - 1]), max(rms[f + 1], rms[f + 2]))
         ))
 
+    def _phoneme_class(sym: str) -> str:
+        s = str(sym)
+        if s.startswith("ZH_"):
+            p = s[3:]
+            if p in ("s", "sh", "x", "c", "ch", "q", "z", "zh", "j"):
+                return "sibilant"
+            if p in ("f", "h", "r"):
+                return "fricative"
+            if p in ("b", "p", "d", "t", "g", "k"):
+                return "plosive"
+            if p in ("m", "n", "l"):
+                return "nasal"
+            return "vowel" if any(c in "aeiouv" for c in p) else "other"
+        if s.startswith("EN_"):
+            p = re.sub(r"[0-2]$", "", s[3:])
+            if p in ("S", "SH", "Z", "ZH", "CH", "JH"):
+                return "sibilant"
+            if p in ("F", "V", "TH", "DH", "HH"):
+                return "fricative"
+            if p in ("P", "B", "T", "D", "K", "G"):
+                return "plosive"
+            if p in ("M", "N", "NG", "L", "R"):
+                return "nasal"
+            return "vowel" if p in ("AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW") else "other"
+        return "other"
+
+    def _hf_flatness_by_class(wav_np, pid_seq, dur_seq, vocab_list):
+        """sanoTTS-inspired 2-8 kHz 频谱平坦度分音素类审计（高平坦度=清擦音噪声自然，低平坦度=浊音谐波纯净）。"""
+        w = np.asarray(wav_np, dtype=np.float64)
+        n_fft_f, hop_f = 1024, 256
+        if w.size < n_fft_f:
+            return {}
+        win = np.hanning(n_fft_f)
+        freqs = np.fft.rfftfreq(n_fft_f, d=1.0 / float(sr))
+        band = (freqs >= 2000.0) & (freqs <= 8000.0)
+        n_frames = 1 + (w.size - n_fft_f) // hop_f
+        cls_vals = {c: [] for c in ("sibilant", "fricative", "plosive", "nasal", "vowel")}
+        cur = 0
+        for pid, d in zip(pid_seq, dur_seq):
+            d_int = int(d)
+            cls = _phoneme_class(vocab_list[int(pid)]) if 0 <= int(pid) < len(vocab_list) else "other"
+            if cls in cls_vals and d_int > 0:
+                for f in range(cur, min(cur + d_int, n_frames)):
+                    seg = w[f * hop_f : f * hop_f + n_fft_f] * win
+                    pwr = np.abs(np.fft.rfft(seg))[band] ** 2 + 1e-12
+                    sfm = float(np.exp(np.mean(np.log(pwr))) / np.mean(pwr))
+                    cls_vals[cls].append(sfm)
+            cur += d_int
+        return {c: float(np.mean(v)) for c, v in cls_vals.items() if v}
+
     mel_mean = torch.tensor(stats["mel_mean"], device=device, dtype=torch.float32)[None, :, None]
     mel_std = torch.tensor(stats["mel_std"], device=device, dtype=torch.float32)[None, :, None]
     def denorm(m): return m * mel_std + mel_mean
@@ -491,6 +545,8 @@ def section_e_link_isolation(
         ("7_inf_text_causal",      "Infer(text_g2p) -> CausalVoc+Harm"),
     ]
     scores = {k: {"utmos": [], "cer": [], "norm_l1": [], "raw_l1": [], "dtw_raw_l1": [], "mod93": [], "holes": []} for k, _ in links}
+    hf_sfm_links = ("0_gt_wav", "1_gt_mel_prevocos", "2_gt_mel_causalvoc")
+    hf_sfm_acc = {k: {c: [] for c in ("sibilant", "fricative", "plosive", "nasal", "vowel")} for k in hf_sfm_links}
     wav_root = out_dir / "wavs"
     wav_root.mkdir(parents=True, exist_ok=True)
     model.eval()
@@ -544,6 +600,8 @@ def section_e_link_isolation(
 
         u_dir = wav_root / uid
         u_dir.mkdir(parents=True, exist_ok=True)
+        pid_list = pids[0, :T_b].detach().cpu().tolist()
+        dur_list = dur_gt[0, :T_b].detach().cpu().tolist()
         for k, (w, m_n, m_r) in link_wavs.items():
             if w is not None:
                 sf.write(u_dir / f"{k}.wav", w, sr)
@@ -552,6 +610,10 @@ def section_e_link_isolation(
                 scores[k]["cer"].append(cer)
                 scores[k]["mod93"].append(_mod93(w))
                 scores[k]["holes"].append(_holes(w))
+                if k in hf_sfm_acc:
+                    sfm_map = _hf_flatness_by_class(w, pid_list, dur_list, frontend.vocab)
+                    for cls_k, val in sfm_map.items():
+                        hf_sfm_acc[k][cls_k].append(val)
             if m_n is not None and m_n.shape[-1] == mels_norm.shape[-1]:
                 scores[k]["norm_l1"].append(float(F.l1_loss(m_n, mels_norm).item()))
                 scores[k]["raw_l1"].append(float(F.l1_loss(m_r, gt_mel_raw).item()))
@@ -572,6 +634,16 @@ def section_e_link_isolation(
         fmt_c = lambda v: (f"{v*100:6.1f}%" if not math.isnan(v) else "   -   ")
         print(f"  {label:38s} | {fmt(u):>7s} | {fmt_c(c):>7s} | {fmt(nl,4):>7s} | {fmt(rl,4):>7s} | {fmt(dl,4):>9s} | {fmt(m93,4):>7s} | {hl:6d}")
         table[k] = {"utmos": u, "cer": c, "norm_l1": nl, "raw_l1": rl, "dtw_raw_l1": dl, "mod93": m93, "holes": hl}
+
+    print(f"\n  [2-8kHz 频谱平坦度分音素类审计 (sanoTTS SFM)] {'sibilant':>9s} | {'fricative':>9s} | {'plosive':>9s} | {'nasal':>9s} | {'vowel':>9s}")
+    sfm_summary = {}
+    for k in hf_sfm_links:
+        vals = {c: _m(hf_sfm_acc[k][c]) for c in ("sibilant", "fricative", "plosive", "nasal", "vowel")}
+        sfm_summary[k] = vals
+        if any(not math.isnan(v) for v in vals.values()):
+            row_s = " | ".join(f"{vals[c]:9.4f}" if not math.isnan(vals[c]) else f"{'-':>9s}" for c in ("sibilant", "fricative", "plosive", "nasal", "vowel"))
+            print(f"    {k:44s} {row_s}")
+    table["hf_flatness_by_class"] = sfm_summary
     return table
 
 
@@ -632,7 +704,7 @@ def section_f_chunk_attn_benchmark(model, device: torch.device):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="AetherTTS Phase 1 (a9) 深度诊断脚本")
+    ap = argparse.ArgumentParser(description="AetherTTS Phase 1 (a11) 深度诊断脚本")
     ap.add_argument("--root", default="./aethertts_exp")
     ap.add_argument("--profile", default="standard_phase1")
     ap.add_argument("--dataset", default="bznsyp")
@@ -660,6 +732,9 @@ def main():
     bb_type = ckpt.get("backbone_type", "chunk_attn")
     lookahead = int(ckpt.get("lookahead", 8))
     first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
+    sd = ckpt["model"]
+    num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2]) if "backbone.layers.0.sink_k" in sd else 0
+    use_xsa = bool(cfg.get("chunk_attn_use_xsa", False))
 
     model = lib.AetherAcousticModel(
         vocab_size=len(ckpt.get("vocab", lib.FRONTEND.vocab)),
@@ -674,13 +749,14 @@ def main():
         dropout=float(cfg.get("dropout_acoustic", 0.0)),
         first_lookahead=first_lookahead,
         effective_fmax=cfg.get("effective_fmax"),
+        num_sinks=num_sinks,
+        use_xsa=use_xsa,
     ).to(device)
-    sd = ckpt["model"]
     if not any(k.startswith("align_aux_head.") for k in sd):
         model.align_aux_head = torch.nn.Identity()
     model.load_state_dict(sd, strict=True)
     model.eval()
-    print(f"[Load] 声学权重加载成功: {ckpt_path} (arch={ckpt.get('arch_tag')}, step={ckpt.get('step')}, best_val_mel={ckpt.get('best_val_mel')}, best_val_infer={ckpt.get('best_val_infer')})")
+    print(f"[Load] 声学权重加载成功: {ckpt_path} (arch={ckpt.get('arch_tag')}, sinks={num_sinks}, xsa={use_xsa}, step={ckpt.get('step')}, best_val_mel={ckpt.get('best_val_mel')}, best_val_infer={ckpt.get('best_val_infer')})")
 
     manifest_path = find_manifest(root, args.dataset, cfg.get("max_train_hours"), args.cache_dir)
     meta = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -689,7 +765,15 @@ def main():
     causal_voc = None
     voc_ckpt = find_vocoder_ckpt(root, args.profile, args.dataset, args.vocoder_ckpt)
     if voc_ckpt is not None:
-        is_legacy_a9 = (ckpt.get("arch_tag") == "a9") or ("_a9" in voc_ckpt.parent.name.lower() and "_a10" not in voc_ckpt.parent.name.lower())
+        voc_raw = torch.load(voc_ckpt, map_location=device, weights_only=False)
+        voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
+        osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
+        head_mode = "physics_a11" if "head.vt_head.weight" in voc_sd else "free_a9"
+        is_legacy_a9 = (
+            osc_mode != "closed_form"
+            and head_mode != "physics_a11"
+            and ((ckpt.get("arch_tag") == "a9") or ("_a9" in voc_ckpt.parent.name.lower() and "_a10" not in voc_ckpt.parent.name.lower() and "_a11" not in voc_ckpt.parent.name.lower()))
+        )
         n_harm = 24 if is_legacy_a9 else int(cfg.get("vocoder_n_harmonics", 48))
         use_chirp = False if is_legacy_a9 else bool(cfg.get("vocoder_chirp", True))
         causal_voc = lib.CausalVocosLite(
@@ -701,10 +785,12 @@ def main():
             sample_rate=int(cfg.get("sample_rate", 24000)),
             n_harmonics=n_harm,
             use_chirp=use_chirp,
+            osc_mode=osc_mode,
+            head_mode=head_mode,
         ).to(device)
-        causal_voc.load_state_dict(torch.load(voc_ckpt, map_location=device, weights_only=True), strict=True)
+        causal_voc.load_state_dict(voc_sd, strict=True)
         causal_voc.eval()
-        print(f"[Load] 谐波源因果声码器: {voc_ckpt} (H={n_harm}, chirp={use_chirp})")
+        print(f"[Load] 谐波源因果声码器: {voc_ckpt} (osc={osc_mode}, head={head_mode}, H={n_harm}, chirp={use_chirp})")
 
     pretrained_vocos = None
     try:

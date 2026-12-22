@@ -819,7 +819,8 @@ def _save_qad_acoustic_ckpt(
         "vocab": list(vocab),
         "backbone_type": baked_student.backbone_type,
         "lookahead": int(getattr(baked_student.backbone, "lookahead", 8)),
-        "arch_tag": (orig_ckpt.get("arch_tag") if isinstance(orig_ckpt, dict) else None) or "a10",
+        "arch_tag": (orig_ckpt.get("arch_tag") if isinstance(orig_ckpt, dict) else None)
+        or ("a11" if (getattr(baked_student, "num_sinks", 0) > 0 or getattr(baked_student, "use_xsa", False)) else "a10"),
         "step": (orig_ckpt.get("step") if isinstance(orig_ckpt, dict) else 0) or 0,
         "inference_only": not any(k.startswith("aligner.") for k in sd),
         "quantization": {
@@ -865,8 +866,8 @@ def main():
     ap.add_argument("--profile", default="full_quality", help="训练档位名称（如 full_quality / standard_phase1）")
     ap.add_argument("--dataset", default="bznsyp", help="数据集标识 (bznsyp / ljspeech / custom_bilingual)")
     ap.add_argument("--language", default="auto", choices=["auto", "zh", "en", "bilingual"], help="目标语种（auto 根据 dataset 自动推断：bznsyp->zh, ljspeech->en）")
-    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L14_W72）")
-    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=14）")
+    ap.add_argument("--model", default="auto", help="声学实验目录前缀（auto 按数据集自动匹配 E3_chunk_attn_C4_L8 或 E3_chunk_attn_C4_L12_W72）")
+    ap.add_argument("--lookahead", type=int, default=None, help="覆写声学前瞻 L（仅用于 --dummy；默认随语种/数据集 zh=8 / en=12）")
     ap.add_argument("--swa-window", type=int, default=None, help="覆写声学左窗口 W（仅用于 --dummy；默认随语种/数据集 zh=48 / en=72）")
     ap.add_argument("--acoustic-ckpt", default="", help="手动指定 FP32 教师声学 checkpoint")
     ap.add_argument("--vocoder-ckpt", default="", help="手动指定 FP32 教师声码器 checkpoint")
@@ -886,7 +887,7 @@ def main():
     ap.add_argument("--voc-lr", type=float, default=1e-5, help="Stage 2 学习率（默认 1e-5，带线性预热）")
     ap.add_argument("--ac-mel-ratio", type=float, default=0.30, help="Stage 2 混入 Stage 1 声学预测 Mel 的比例")
     ap.add_argument("--min-numel", type=int, default=W8A32_MIN_NUMEL, help="W8A32 最小量化权重元素数（默认 4096）")
-    ap.add_argument("--protect-head", action="store_true", help="可选保留 head.out / mel_out 为 FP32")
+    ap.add_argument("--protect-head", action="store_true", help="可选保留 head.out / res_out / mel_out 为 FP32")
     ap.add_argument("--device", default="", help="训练设备: cuda / cpu（默认自动检测）")
     ap.add_argument("--seed", type=int, default=42, help="随机种子")
     ap.add_argument("--log-every", type=int, default=50, help="日志打印间隔步数")
@@ -920,7 +921,16 @@ def main():
         cfg["text_lookahead"] = dummy_la
         cfg["text_first_lookahead"] = dummy_la0
         cfg["swa_window"] = dummy_w
-        print(f"[Load] --dummy 模式：初始化随机权重 a10 (lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}) 与 CausalVocosLite (48h chirp)")
+        cfg["chunk_attn_num_sinks"] = int(cfg.get("chunk_attn_num_sinks", 2))
+        cfg["chunk_attn_use_xsa"] = bool(cfg.get("chunk_attn_use_xsa", True))
+        cfg["vocoder_osc_mode"] = str(cfg.get("vocoder_osc_mode", "closed_form"))
+        cfg["vocoder_head_mode"] = str(cfg.get("vocoder_head_mode", "physics_a11"))
+        print(
+            f"[Load] --dummy 模式：初始化随机权重 a11 "
+            f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, "
+            f"sinks={cfg['chunk_attn_num_sinks']}, xsa={cfg['chunk_attn_use_xsa']}) "
+            f"与 CausalVocosLite (osc={cfg['vocoder_osc_mode']}, head={cfg['vocoder_head_mode']})"
+        )
         stats = {
             "mel_mean": [-4.5] * cfg["n_mels"],
             "mel_std": [2.2] * cfg["n_mels"],
@@ -938,6 +948,8 @@ def main():
                 frame_lookahead=cfg["frame_lookahead"],
                 dropout=0.0,
                 first_lookahead=dummy_la0,
+                num_sinks=cfg["chunk_attn_num_sinks"],
+                use_xsa=cfg["chunk_attn_use_xsa"],
             ).export_inference_copy().float().eval()
         if args.stage in ("vocoder", "both"):
             teacher_voc = lib.CausalVocosLite(
@@ -949,6 +961,8 @@ def main():
                 sample_rate=cfg["sample_rate"],
                 n_harmonics=int(cfg.get("vocoder_n_harmonics", 48)),
                 use_chirp=bool(cfg.get("vocoder_chirp", True)),
+                osc_mode=cfg["vocoder_osc_mode"],
+                head_mode=cfg["vocoder_head_mode"],
             ).float().eval()
             teacher_voc.set_mel_stats(
                 np.full(cfg["n_mels"], -4.5, dtype=np.float32),
@@ -959,7 +973,10 @@ def main():
             ac_path = find_acoustic_ckpt(root, args.model, args.profile, args.dataset, args.acoustic_ckpt)
             teacher_ac, ac_cfg, stats, vocab, orig_ac_ckpt = load_acoustic_model(ac_path)
             cfg.update(ac_cfg)
-            print(f"[Load] 教师声学权重: {ac_path} ({lib.count_params_m(teacher_ac):.2f}M, L={teacher_ac.lookahead})")
+            print(
+                f"[Load] 教师声学权重: {ac_path} ({lib.count_params_m(teacher_ac):.2f}M, "
+                f"L={teacher_ac.lookahead}, sinks={getattr(teacher_ac, 'num_sinks', 0)}, xsa={getattr(teacher_ac, 'use_xsa', False)})"
+            )
         if args.stage in ("vocoder", "both"):
             orig_voc_path = find_vocoder_ckpt(root, args.profile, args.dataset, args.vocoder_ckpt)
             if orig_voc_path is None:
@@ -967,8 +984,9 @@ def main():
             teacher_voc = load_vocoder_model(orig_voc_path, cfg)
             print(
                 f"[Load] 教师声码器权重: {orig_voc_path} "
-                f"(dim={teacher_voc.dim}, H={teacher_voc.n_harmonics}, chirp={teacher_voc.use_chirp}, "
-                f"{lib.count_params_m(teacher_voc):.2f}M)"
+                f"(dim={teacher_voc.dim}, osc={getattr(teacher_voc, 'osc_mode', 'chebyshev')}, "
+                f"head={getattr(teacher_voc, 'head_mode', 'free_a9')}, H={teacher_voc.n_harmonics}, "
+                f"chirp={teacher_voc.use_chirp}, {lib.count_params_m(teacher_voc):.2f}M)"
             )
         eff_lang = _resolve_export_language(args.language, args.dataset, cfg)
 
@@ -1049,9 +1067,13 @@ def main():
             protect_head=args.protect_head,
             log_every=args.log_every,
         )
+        is_a11_voc = (
+            getattr(teacher_voc, "osc_mode", "chebyshev") == "closed_form"
+            or getattr(teacher_voc, "head_mode", "free_a9") == "physics_a11"
+        )
         arch_tag = (
             (orig_ac_ckpt.get("arch_tag") if isinstance(orig_ac_ckpt, dict) else None)
-            or ("a10" if teacher_voc.use_chirp else "a9")
+            or ("a11" if is_a11_voc else ("a10" if teacher_voc.use_chirp else "a9"))
         )
         qad_voc_path = qad_dir / "vocoder_qad_w8a32.pt"
         _save_qad_vocoder_ckpt(baked_voc, orig_voc_path, arch_tag, voc_meta, qad_voc_path)
