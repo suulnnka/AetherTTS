@@ -74,7 +74,8 @@
 python scripts/aethertts_phase1.py --selftest --skip-pip
 
 # 1) 中文单语全量训练（a11.1 默认：sinks=2, xsa=True, closed_form, free_a11, ffn_mult=3.0, GTA@75% p=0.25）
-#    可选：--vocoder-batch-size 16 覆写声码器 batch（默认按显存 8/16/24）；--vocoder-compile-disc 让 Stage 2 判别器前向走 torch.compile CUDA Graph（约 1.3x，bf16 舍入级数值差异，失败自动回退 eager）
+#    声学 --batch-size 同样按 bs=64 基准等比缩放步数（如 bs=32 → 80000 步，样本总量与 40000 步 x 64 一致）
+#    可选：--vocoder-batch-size 16 覆写声码器 batch（默认按显存 8/16/24；步数按 8/bs 等比缩放，如 bs=16 时为 4000+21000 步，样本总量不变）；--vocoder-compile-disc 让 Stage 2 判别器前向走 torch.compile CUDA Graph（约 1.3x，bf16 舍入级数值差异，失败自动回退 eager）
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 
 # 2) 英文单语全量训练（ljspeech 自动启用 C=4, L=12, L0=6, W=72 + a11.1）
