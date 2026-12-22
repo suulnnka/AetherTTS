@@ -257,8 +257,13 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
     n_mels = int(sd["mel_mean"].shape[1]) if "mel_mean" in sd else int(cfg.get("n_mels", 100))
     dim = int(sd["norm_in.weight"].shape[0]) if "norm_in.weight" in sd else int(cfg.get("vocoder_dim", 320))
     is_physics_a11 = "head.vt_head.weight" in sd
-    head_mode = "physics_a11" if is_physics_a11 else "free_a9"
     osc_mode = "closed_form" if "harm_source.tilt_head.weight" in sd else "chebyshev"
+    if is_physics_a11:
+        head_mode = "physics_a11"
+    elif osc_mode == "closed_form" or str(cfg.get("vocoder_head_mode", "")) == "free_a11":
+        head_mode = "free_a11"
+    else:
+        head_mode = "free_a9"
     if is_physics_a11 and "head.res_out.bias" in sd:
         n_bins = int(sd["head.res_out.bias"].shape[0]) // 3
     elif "head.out.bias" in sd:
@@ -276,10 +281,10 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
         else (2.5 if is_physics_a11 else 3.0)
     )
 
-    # 自动识别 a9 (24 阶常频) vs a10 (48 阶啁啾) vs a11 (闭式全奈奎斯特 + 物理头)
+    # 自动识别 a9 (24 阶常频) vs a10 (48 阶啁啾) vs a11/a11.1 (闭式全奈奎斯特 + free_a11/physics_a11 头)
     arch_hint = (raw.get("arch_tag") if isinstance(raw, dict) else None) or ""
     dir_hint = voc_ckpt_path.parent.name.lower()
-    is_legacy_a9 = (not is_physics_a11) and ((arch_hint == "a9") or ("_a9" in dir_hint and "_a10" not in dir_hint and "_a11" not in dir_hint))
+    is_legacy_a9 = (head_mode == "free_a9" and osc_mode != "closed_form") and ((arch_hint == "a9") or ("_a9" in dir_hint and "_a10" not in dir_hint and "_a11" not in dir_hint))
     if "vocoder_n_harmonics" in cfg and not is_legacy_a9:
         n_harmonics = int(cfg["vocoder_n_harmonics"])
         use_chirp = bool(cfg.get("vocoder_chirp", True))
@@ -305,9 +310,10 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
         head_mode=head_mode,
         ffn_mult=ffn_mult,
     )
+    sd = {k: (v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v) for k, v in sd.items()}
     voc.load_state_dict(sd, strict=True)
     voc._aethertts_quant_meta = raw.get("quantization") if isinstance(raw, dict) else None
-    return voc.float().eval()
+    return voc.eval()
 
 
 # ==============================================================================
@@ -664,19 +670,21 @@ def _harmonic_oscillate_onnx(
         pg_k = pg_k - torch.floor(pg_k)
         pg_k1 = (k_int_d + 1.0) * phase_grid
         pg_k1 = pg_k1 - torch.floor(pg_k1)
-        cos_t = torch.cos(theta)
+        sin_half = torch.sin(0.5 * theta)
+        one_m_cos = 2.0 * sin_half * sin_half
         cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
         cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
         if raw_r is not None:
-            r = 0.55 + 0.41 * torch.sigmoid(raw_r.float() + 1.2)
+            alpha = 0.06 + 0.54 * torch.sigmoid(raw_r.float() - 0.6931472)
         else:
-            r = torch.full_like(k_int, 0.55 + 0.41 / (1.0 + math.exp(-1.2)))
+            alpha = torch.full_like(k_int, 0.24)
+        r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.988)
+        one_m_r = 1.0 - r
         r2 = r * r
         rk = torch.pow(r, k_int)
         rk1 = rk * r
-        rk2 = rk1 * r
-        num = r * cos_t - r2 - rk1 * cos_k1 + rk2 * cos_k
-        denom = 1.0 - 2.0 * r * cos_t + r2
+        num = r * (one_m_r - one_m_cos) - rk1 * (cos_k1 - r * cos_k)
+        denom = one_m_r * one_m_r + 2.0 * r * one_m_cos
         s_raw = num / denom + k_frac * rk1 * cos_k1
         rms = torch.sqrt(0.5 * (r2 * (1.0 - rk * rk) / (1.0 - r2) + (k_frac * k_frac) * (rk1 * rk1)) + 1e-8)
         s_time = (s_raw / rms) * 0.11
@@ -717,9 +725,10 @@ def _istft_head_frames_onnx(
     uv_prob: torch.Tensor = None,
     noise_pos: torch.Tensor = None,
 ) -> torch.Tensor:
-    """谐波源-滤波器 + 噪声双分支复频域合成 -> 纯实数 irfft + Hann 窗，输出 [B, F, n_fft]（支持 a11 physics_a11 与 legacy free_a9）。"""
+    """谐波源-滤波器 + 噪声双分支复频域合成 -> 纯实数 irfft + Hann 窗，输出 [B, F, n_fft]（支持 a11.1 free_a11、physics_a11 与 legacy free_a9）。"""
     xf = x.float()
-    if getattr(head, "head_mode", "free_a9") != "physics_a11":
+    head_mode = getattr(head, "head_mode", "free_a9")
+    if head_mode != "physics_a11":
         mag_h, p_h, mag_n, p_n = head.out(xf).chunk(4, dim=-1)
         amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
         spec_re = amp_n * torch.cos(p_n)
@@ -731,6 +740,9 @@ def _istft_head_frames_onnx(
 
         spec_re = spec_re + (harm_re * filt_re - harm_im * filt_im)
         spec_im = spec_im + (harm_re * filt_im + harm_im * filt_re)
+        if head_mode == "free_a11":
+            spec_re = spec_re * head.dc_nyq_mask
+            spec_im = spec_im * head.dc_nyq_mask
         return fft.irfft(spec_re, spec_im) * head.window[None, None, :]
 
     nb = head.n_bins
@@ -1511,7 +1523,7 @@ def main():
     ap.add_argument("--dummy-num-sinks", type=int, default=2, help="--dummy 模式 Attention Sinks 数（默认 2；设 0 可测旧版 a10）")
     ap.add_argument("--dummy-no-xsa", action="store_true", help="--dummy 模式关闭 XSA（兼容测旧版 a10）")
     ap.add_argument("--dummy-vocoder-osc", default="closed_form", choices=["closed_form", "chebyshev"], help="--dummy 模式声码器谐波源（默认 closed_form）")
-    ap.add_argument("--dummy-vocoder-head", default="physics_a11", choices=["physics_a11", "free_a9"], help="--dummy 模式声码器复频头（默认 physics_a11）")
+    ap.add_argument("--dummy-vocoder-head", default="free_a11", choices=["free_a11", "free_a9", "physics_a11"], help="--dummy 模式声码器复频头（默认 free_a11）")
     ap.add_argument("--mode", default="both", choices=["offline", "streaming", "both"], help="导出模式（默认 both）")
     ap.add_argument("--out-dir", default="", help="ONNX 输出目录（留空时 en 默认 ./onnx_export_en，其余默认 ./onnx_export）")
     ap.add_argument("--copy-lexicon", action="store_true", default=True, help="若输出目录缺少 lexicon/，自动从 ./lexicon 复制对应语种词典 TSV")
@@ -1569,9 +1581,9 @@ def main():
         cfg["chunk_use_xsa"] = dummy_xsa
         cfg["vocoder_osc_mode"] = args.dummy_vocoder_osc
         cfg["vocoder_head_mode"] = args.dummy_vocoder_head
-        dummy_ffn_mult = float(cfg.get("vocoder_ffn_mult", 2.5)) if args.dummy_vocoder_head == "physics_a11" else 3.0
+        dummy_ffn_mult = 2.5 if args.dummy_vocoder_head == "physics_a11" else float(cfg.get("vocoder_ffn_mult", 3.0))
         cfg["vocoder_ffn_mult"] = dummy_ffn_mult
-        ver_tag = "a11" if (dummy_sinks > 0 or dummy_xsa or args.dummy_vocoder_osc == "closed_form" or args.dummy_vocoder_head == "physics_a11") else "a10"
+        ver_tag = "a11.1" if (dummy_sinks > 0 or dummy_xsa or args.dummy_vocoder_osc == "closed_form" or args.dummy_vocoder_head in ("free_a11", "physics_a11")) else "a10"
         print(
             f"[Load] --dummy 模式：初始化随机权重 AetherTTS {ver_tag} "
             f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, sinks={dummy_sinks}, xsa={dummy_xsa}) "

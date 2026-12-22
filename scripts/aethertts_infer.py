@@ -253,7 +253,12 @@ class AetherTTS:
         voc_qmeta = voc_raw.get("quantization") if isinstance(voc_raw, dict) else None
         voc_sd = voc_raw["voc"] if isinstance(voc_raw, dict) and "voc" in voc_raw else voc_raw
         osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
-        head_mode = "physics_a11" if "head.vt_head.weight" in voc_sd else "free_a9"
+        if "head.vt_head.weight" in voc_sd:
+            head_mode = "physics_a11"
+        elif osc_mode == "closed_form" or str(cfg.get("vocoder_head_mode", "")) == "free_a11":
+            head_mode = "free_a11"
+        else:
+            head_mode = "free_a9"
         voc_dim = int(voc_sd["norm_in.weight"].shape[0]) if "norm_in.weight" in voc_sd else int(cfg["vocoder_dim"])
         voc_ffn_mult = (
             float(voc_sd["blocks.0.pw1.weight"].shape[0]) / float(voc_dim)
@@ -262,7 +267,7 @@ class AetherTTS:
         )
         is_legacy_a9 = (
             osc_mode != "closed_form"
-            and head_mode != "physics_a11"
+            and head_mode == "free_a9"
             and ((voc_arch == "a9") or (self.arch_tag == "a9") or ("_a9" in self.vocoder_path.parent.name.lower() and "_a10" not in self.vocoder_path.parent.name.lower() and "_a11" not in self.vocoder_path.parent.name.lower()))
         )
         n_harm = 24 if is_legacy_a9 else int(cfg.get("vocoder_n_harmonics", 48))

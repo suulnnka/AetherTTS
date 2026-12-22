@@ -55,12 +55,14 @@ CFG = {
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
     "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),
-    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "2.5")),
+    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "3.0")),
     "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),
     "vocoder_chirp": True,
     "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),
-    "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "physics_a11"),
-    "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.5")),
+    "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "free_a11"),
+    "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),
+    "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.25")),
+    "vocoder_gta_start_ratio": float(os.environ.get("AETHER_GTA_START_RATIO", "0.75")),
     "frame_lookahead": int(os.environ.get("AETHER_FRAME_LOOKAHEAD", "2")),
     "vocoder_lookahead": _VOC_LA_DEFAULT,
     "profile": os.environ.get("AETHER_PROFILE", "standard_phase1"),
@@ -2543,7 +2545,7 @@ class AetherAcousticModel(nn.Module):
             + 0.35 * loss_align_aux
             + 0.50 * loss_dur
             + 0.50 * loss_f0
-            + 0.25 * loss_uv
+            + 0.35 * loss_uv  # a11.1: 补偿 prosody_delta_std_loss 放大 F0 梯度后在共享 f0_uv_predictor 主干上对清浊音分类的挤压
             + 0.25 * loss_energy
             + 0.50 * loss_align
             + 0.15 * bin_weight * loss_bin
@@ -2750,17 +2752,15 @@ def _make_noise_spec_bank(
 
 
 class StreamingISTFTHead(nn.Module):
-    """谐波源-滤波器 + 物理分频随机噪声双分支流式 iSTFT 头（a11 physics_a11 升级版，兼容 legacy free_a9）：
-    - a11 physics_a11：
-      1) 64 维 Mel 声道带经预融合矩阵 phi_fused 一次 MatMul 同时生成平滑声道包络与解析因果最小相位 phi_min，
-         叠加全音色可学习静态相位 theta_static 与 128 维精细残差瓶颈头 (res_mag_h, bounded res_p_h, res_mag_n)，
-         兼得最高 24 kHz 细粒度音质、零 44°/帧相位抖动与 >2x 头层算力压缩；
-      2) 噪声分支改用 128 帧确定性复白噪频谱库（步长 13 互质查表，零 PRNG、离线↔流式逐位等价）+ 5 频带非周期性 (bap) 与 uv 物理门控，
-         清擦音宽带自然不发闷、浊音低频结构性杜绝噪声入侵，并叠加 <3 kHz 喉音 Creak 激励源增强真人质感；
-      3) 结构性将 DC (bin 0) 与 Nyquist (bin N/2) 置零，彻底阻断直流偏置漂移；
-    - free_a9：完整保留旧版 a9/a10 4×513 自由复频头以 100% 兼容历史权重加载与导出。"""
+    """谐波源-滤波器 + 瞬态/噪声双分支流式 iSTFT 头（a11.1 free_a11 默认版，完整兼容 legacy free_a9 与实验性 physics_a11）：
+    - a11.1 free_a11（默认）：
+      1) 全容量 4×513 自由复频头：谐波滤波器 (gain_h, p_h) 调制全奈奎斯特连续相位谐波载波，
+         噪声/瞬态分支 (amp_n, p_n) 具备完整独立复相位控制，精准刻画塞音/塞擦音 1–3 ms 瞬态与宽带高频气声（零噪声库瑞利幅度抖动、零 noise_pos 流式状态）；
+      2) 结构性将 DC (bin 0) 与 Nyquist (bin N/2) 置零，彻底阻断直流偏置漂移；
+    - free_a9：完整保留旧版 a9/a10 4×513 自由复频头以 100% 逐位兼容历史权重加载与导出；
+    - physics_a11：保留初版 a11 最小相位基底 + 确定性噪声库头供消融对照与历史权重兼容。"""
 
-    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256, head_mode: str = "physics_a11", sample_rate: int = 24000, res_hidden: int = 128, n_vt_bands: int = 64, noise_bank_size: int = 64):
+    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256, head_mode: str = "free_a11", sample_rate: int = 24000, res_hidden: int = 128, n_vt_bands: int = 64, noise_bank_size: int = 64):
         super().__init__()
         self.dim = dim
         self.n_fft = n_fft
@@ -2811,6 +2811,11 @@ class StreamingISTFTHead(nn.Module):
                 self.out.bias.zero_()
                 # 噪声分支幅值初值置 -2.0（温和气声底），谐波滤波器增益初值 exp(0)=1.0，Step 1 起即具备相干谐波语音
                 self.out.bias[2 * self.n_bins : 3 * self.n_bins].fill_(-2.0)
+            if self.head_mode == "free_a11":
+                dc_mask = torch.ones(1, 1, self.n_bins, dtype=torch.float32)
+                dc_mask[..., 0] = 0.0
+                dc_mask[..., -1] = 0.0
+                self.register_buffer("dc_nyq_mask", dc_mask, persistent=False)
 
     def _frames_to_time(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False, uv_prob: torch.Tensor = None, noise_pos: int = 0):
         with torch.autocast(x.device.type, enabled=False):  # 幅值 / 相位头强制 FP32：bf16 输出会给重建波形引入量化底噪
@@ -2818,17 +2823,28 @@ class StreamingISTFTHead(nn.Module):
             if self.head_mode != "physics_a11":
                 mag_h, p_h, mag_n, p_n = self.out(xf).chunk(4, dim=-1)
                 amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
-                spec = torch.complex(amp_n * torch.cos(p_n), amp_n * torch.sin(p_n))
+                spec_re = amp_n * torch.cos(p_n)
+                spec_im = amp_n * torch.sin(p_n)
                 harm_mag = None
                 if harm_spec is not None:
                     gain_h = torch.exp(mag_h.clamp(min=-8.0, max=4.0))
-                    filt_h = torch.complex(gain_h * torch.cos(p_h), gain_h * torch.sin(p_h))
-                    spec = spec + harm_spec * filt_h
+                    filt_re = gain_h * torch.cos(p_h)
+                    filt_im = gain_h * torch.sin(p_h)
+                    hr_f = harm_spec.real.float()
+                    hi_f = harm_spec.imag.float()
+                    spec_re = spec_re + (hr_f * filt_re - hi_f * filt_im)
+                    spec_im = spec_im + (hr_f * filt_im + hi_f * filt_re)
                     if return_aux:
-                        harm_mag = torch.sqrt(harm_spec.real.square() + harm_spec.imag.square() + 1e-10) * gain_h
-                frames = torch.fft.irfft(spec, n=self.n_fft, dim=-1) * self.window[None, None, :]
+                        harm_mag = torch.sqrt(hr_f.square() + hi_f.square() + 1e-10) * gain_h
+                if self.head_mode == "free_a11":
+                    spec_re = spec_re * self.dc_nyq_mask
+                    spec_im = spec_im * self.dc_nyq_mask
+                frames = torch.fft.irfft(torch.complex(spec_re, spec_im), n=self.n_fft, dim=-1) * self.window[None, None, :]
                 if return_aux:
-                    return frames, {"p_h": p_h, "amp_n": amp_n, "harm_mag": harm_mag}
+                    aux = {"p_h": p_h, "amp_n": amp_n, "harm_mag": harm_mag}
+                    if self.head_mode == "free_a11":
+                        aux["dc_nyq_max"] = torch.maximum(spec_re[..., [0, -1]].abs().max(), spec_im[..., [0, -1]].abs().max())
+                    return frames, aux
                 return frames
 
             B, T, _ = xf.shape
@@ -2962,8 +2978,9 @@ class CausalHarmonicSource(nn.Module):
     """连续相位 STFT 谐波激励源（a11 闭式全奈奎斯特几何级数 + 动态声门倾斜 + 因果线性啁啾升级版，兼容 a9/a10 切比雪夫）：
     - 2 层空洞因果基频头 (k=5, d=1,2 -> 叠加 4 帧前瞻后感受野 17 帧≈181ms) 精准预测 (log_f0, uv_logit)；
     - 在 float64 下做梯形相位积分，并叠加 strictly-causal 后向斜率线性啁啾二次项 0.5*slope*t²（四声陡降 OLA 一致性 >0.99）；
-    - a11 closed_form 模式：以 O(1) 闭式几何级数求和（仅 3 次 cos，零循环）自动覆盖至 0.45*sr (10.8 kHz) 的全部谐波（男低音可达 100+ 阶），
-      叠加小数阶奈奎斯特平滑渐隐防跨频爆音，并由独立 tilt_head(h) 动态控制声门频谱倾斜因子 r ∈ [0.55, 0.96]；
+    - a11.1 closed_form 模式：以 O(1) 闭式几何级数求和（零循环）自动覆盖至 0.45*sr (10.8 kHz) 的全部谐波（男低音可达 100+ 阶），
+      叠加小数阶奈奎斯特平滑渐隐防跨频爆音，并由独立 tilt_head(h) 控制音高无关频域衰减 α ∈ [0.06, 0.60] Np/kHz（r = exp(-α·f0/1000)），
+      搭配无抵消误差分母 (1-r)² + 4r·sin²(θ/2)，男女全音域 4–10.8 kHz 高次谐波充沛且 FP32 误差 <1e-5；
     - pitch_out 梯度严格隔离（theta/k_int/uv_prob 全在 no_grad() 中计算），杜绝 GAN 反冲基频头，同时离线↔任意切块流式 100% 数学等价。"""
 
     def __init__(self, dim: int = 320, n_fft: int = 1024, hop_length: int = 256, sample_rate: int = 24000, n_harmonics: int = 48, n_cond_harm: int = 8, use_chirp: bool = True, osc_mode: str = "closed_form"):
@@ -3053,7 +3070,8 @@ class CausalHarmonicSource(nn.Module):
                 pg_k = pg_k - torch.floor(pg_k)
                 pg_k1 = (k_int_d + 1.0) * phase_grid
                 pg_k1 = pg_k1 - torch.floor(pg_k1)
-                cos_t = torch.cos(theta)
+                sin_half = torch.sin(0.5 * theta)
+                one_m_cos = 2.0 * sin_half * sin_half
                 cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
                 cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
             else:
@@ -3082,16 +3100,19 @@ class CausalHarmonicSource(nn.Module):
 
         if self.osc_mode == "closed_form":
             with torch.autocast(f0_in.device.type, enabled=False):
+                # a11.1: 音高无关频域衰减 α ∈ [0.06, 0.60] Np/kHz（初值 0.24 Np/kHz ≈ -2.08 dB/kHz，全音域精准匹配 a10 4–8 kHz 能量且补全男声 8–10.8 kHz）
                 if raw_r is not None:
-                    r = 0.55 + 0.41 * torch.sigmoid(raw_r.float() + 1.2)
+                    alpha = 0.06 + 0.54 * torch.sigmoid(raw_r.float() - 0.6931472)
                 else:
-                    r = torch.full((B, C, 1), 0.55 + 0.41 / (1.0 + math.exp(-1.2)), device=f0_in.device, dtype=torch.float32)
+                    alpha = torch.full((B, C, 1), 0.24, device=f0_in.device, dtype=torch.float32)
+                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.988)
+                one_m_r = 1.0 - r
                 r2 = r * r
                 rk = torch.pow(r, k_int)
                 rk1 = rk * r
-                rk2 = rk1 * r
-                num = r * cos_t - r2 - rk1 * cos_k1 + rk2 * cos_k
-                denom = 1.0 - 2.0 * r * cos_t + r2
+                # 无抵消误差形式：1 - 2r cos(θ) + r² = (1-r)² + 2r(1-cos θ)，r 接近 0.988 且 θ→0 时 FP32 误差仍 <1e-5
+                num = r * (one_m_r - one_m_cos) - rk1 * (cos_k1 - r * cos_k)
+                denom = one_m_r * one_m_r + 2.0 * r * one_m_cos
                 s_raw = num / denom + k_frac * rk1 * cos_k1
                 rms = torch.sqrt(0.5 * (r2 * (1.0 - rk * rk) / (1.0 - r2) + (k_frac * k_frac) * (rk1 * rk1)) + 1e-8)
                 s_time = (s_raw / rms) * 0.11
@@ -3151,7 +3172,7 @@ class CausalVocosLite(nn.Module):
         self, n_mels: int = 100, dim: int = 320, n_layers: int = 8, kernel_size: int = 7,
         n_fft: int = 1024, hop_length: int = 256, lookahead: int = 4, sample_rate: int = 24000,
         dilations: tuple = (1, 2, 4, 1, 2, 4, 1, 2), n_harmonics: int = 48, use_chirp: bool = True,
-        osc_mode: str = "closed_form", head_mode: str = "physics_a11", ffn_mult: float = None,
+        osc_mode: str = "closed_form", head_mode: str = "free_a11", ffn_mult: float = None,
     ):
         super().__init__()
         self.dim = dim

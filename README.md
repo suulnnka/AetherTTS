@@ -2,15 +2,15 @@
 
 面向 **嵌入式 Linux（中低端手机 SoC 水平、纯 CPU）** 的高自然度中英双语（支持中英混读）**双向流式**语音合成系统，目标听感对标 Siri / 小爱同学。
 
-> **当前阶段：Phase 1 `a11` 下一代模型架构升级与端侧 W8A32 闭环** — 主力 `E3_chunk_attn_C4_L8`（`a11` 架构 / `v5` 特征缓存）
+> **当前阶段：Phase 1 `a11.1` 下一代模型架构升级与端侧 W8A32 闭环** — 主力 `E3_chunk_attn_C4_L8`（`a11.1` 架构 / `v5` 特征缓存）
 >
 > - `a8` 解决对齐坍缩；`a9` 实机 2 线程 INT8 流式达成 `TTFA ≈ 27.8 ms` / `RTF ≈ 0.149`；`a10` 完成 `v5` 真清浊音特征、2D Mel 判别器与 48 阶啁啾谐波源升级。
-> - `a11` 坚持「**① 音质首位 > ② 流式 RTF > ③ 参数体积**」，融合 `sanoTTS` 与 `chotu-tts` 最佳实践，在完整保留 `dim=320` 8 层空洞 ConvNeXt 声码器主干的前提下完成全面升级：
->   - **声学（`5.15M`）**：`ChunkLookaheadLayer` 新增 `num_sinks=2` 无位置编码 Attention Sinks + Exclusive Self-Attention (`XSA`)，配合 `F0/Energy` 差分+句内动态范围损失 (`prosody_delta_std_loss`)，长句流式更稳、韵律更有起伏；
->   - **声码器（`5.14M`）**：`CausalHarmonicSource` 升级为 `O(1)` 闭式全奈奎斯特（`10.8 kHz`）几何级数谐波源 + 动态声门倾斜 `tilt_head`（`pitch_out` 梯度严格隔离）；`StreamingISTFTHead` 升级为物理最小相位基底 + `128` 维精细残差瓶颈 + `5` 频带 `bap` 门控 64 帧 FP16 确定性复白噪/`<3 kHz` 喉音激励库 + 结构性 DC/Nyquist 置零，ConvNeXt FFN 采用紧凑 `2.5×`（`mid=800`）；
->   - **训练与导出**：声码器 OLA 边缘 `512` 采样点裁剪 + 去 DC 匹配 + Log-RMS 响度锚定 + `50%` 切入 `35%` GT-F0 对齐 GTA + 判别器防塌缩；ONNX 导出支持 SHA-256 常量去重与 W8A32 物理表保护（三段流式 W8A32 总计 **`11.19 MB`** 低于 `a10` 的 `11.71 MB`，其中 `vocoder_step.int8` 仅 **`5.88 MB`**，同口径 2 线程 CPU 声码器流式加速 `17–23%`，QAD 烘焙对齐 `vocoder_SNR = 95.7 dB`），100% 复用 `v5` 特征缓存并兼容历史 `a9/a10` 权重。
+> - `a11` 首轮 `BZNSYP full_quality` 实测验证了声学侧收益（`UTMOS_PreVocos` `3.239` vs `a10` `3.170`、`Formant_Sharp` `0.777` vs `0.726`、`Mod_93Hz` `0.0024` vs `0.0036`、CPU 2 线程加速 `22%`），同时定位了初版 `physics_a11` 噪声库瑞利幅度抖动、固定 `r^h` 高频谐波衰减过陡、FFN 压缩与 8 判别器失衡及 GTA 过早介入导致的自训声码器音质回退；**`a11.1`** 坚持「**① 音质首位 > ② 流式 RTF > ③ 参数体积**」完成针对性修复：
+>   - **声学（`5.15M`）**：保留 `num_sinks=2` NoPE Attention Sinks + Exclusive Self-Attention (`XSA`) + `prosody_delta_std_loss`，上调 `loss_uv` 权重至 `0.35` 平衡共享 `f0_uv_predictor` 梯度，并修正评测表 `infer_params_m` 剔除训练期 `align_aux_head`；
+>   - **声码器（`6.36M`，全容量 `dim=320, mult=3.0`）**：`CausalHarmonicSource` 升级为**音高无关频域衰减 `α ∈ [0.06, 0.60] Np/kHz` (`r = exp(-α·f0/1000)`) + 无抵消误差分母 `(1-r)² + 4r·sin²(θ/2)`** 的 `O(1)` 闭式全奈奎斯特（`10.8 kHz`）谐波源；`StreamingISTFTHead` 默认采用 `free_a11`（全容量 `4×513` 自由复频头恢复塞音/塞擦音瞬态独立相位 + 结构性 DC/Nyquist 置零，消除噪声库与 `noise_pos` 状态）；
+>   - **训练与导出**：保留 OLA 边缘 `512` 采样点裁剪与去 DC 匹配，修正判别器护栏为单判别器均值（`< 0.25` 暂缓更新），恢复 Stage 2 末 `25%`（`75%` 处切入）`p=0.25` 温和 GTA 微调与 `0.2` Log-RMS 锚定；ONNX 导出支持 SHA-256 常量去重与 `float64` 相位缓冲保真（三段流式 W8A32 总计 **`11.71 MB`** 与 `a10` 持平，其中 `vocoder_step.int8` `6.40 MB`，2 线程纯 CPU 声码器较 `a10` 提速 **`26.6%`**，QAD 烘焙对齐 `vocoder_SNR = 94.1 dB`），100% 复用 `v5` 特征缓存并兼容历史 `a9/a10/physics_a11` 权重。
 >
-> 升级明细、实测对比与训练命令见 [`docs/08_phase1_a11_architecture_upgrade.md`](docs/08_phase1_a11_architecture_upgrade.md)（历史 `a9/a10` 取证见 [`docs/07_phase1_a9_forensics_and_a10_upgrade.md`](docs/07_phase1_a9_forensics_and_a10_upgrade.md)）。
+> 升级明细、BZNSYP 实测取证与 `a11.1` 修复见 [`docs/08_phase1_a11_architecture_upgrade.md`](docs/08_phase1_a11_architecture_upgrade.md)（历史 `a9/a10` 取证见 [`docs/07_phase1_a9_forensics_and_a10_upgrade.md`](docs/07_phase1_a9_forensics_and_a10_upgrade.md)）。
 
 ---
 
@@ -21,9 +21,9 @@
 | **运行硬件** | 嵌入式 Linux（ARMv8 Cortex-A55/A76 级 SoC），**纯 CPU**（≤ 2 大核，RAM < 150 MB） |
 | **音质与音色** | **单音色特化**（对标 Siri / 小爱同学）：零幻觉、零吞字、准确多音字与韵律、24 kHz |
 | **语种能力** | 中文 + 英文 + 偶尔中英混读（Code-Switching） |
-| **生成范式** | **单步直出 + 物理锚定闭式啁啾谐波源-滤波器（`a11`）**：`NoPE Sinks + XSA` 分块前瞻主干 + 显式 Duration + 多尺度空洞 `F0/UV`/Energy 预测 + 6 层空洞帧解码器 + `O(1)` 闭式全奈奎斯特谐波源 & 最小相位/`bap` 分频噪声 `CausalVocosLite`；推理端到端 `~10.29M`（声学 `5.15M` + 声码器 `5.14M`，三段 W8A32 共 `11.19 MB`），Aligner / 深监督头 / 训练期 2D Mel 判别器全部剥离 |
+| **生成范式** | **单步直出 + 音高无关闭式全奈奎斯特啁啾谐波源-滤波器（`a11.1`）**：`NoPE Sinks + XSA` 分块前瞻主干 + 显式 Duration + 多尺度空洞 `F0/UV`/Energy 预测 + 6 层空洞帧解码器 + `O(1)` 音高无关闭式全奈奎斯特谐波源 & `free_a11` 去直流自由复频头 `CausalVocosLite`；推理端到端 `11.51M`（声学 `5.15M` + 声码器 `6.36M`，三段 W8A32 共 `11.71 MB`），Aligner / 深监督头 / 训练期 2D Mel 判别器全部剥离 |
 | **流式能力** | **流式输入（对接 LLM）+ 流式输出**：前端消歧滑窗与声学右前瞻共享 `L=8` 音素预算（英文默认 `L=12`，Chunk 0 渐进首块前瞻 `L0=6`）；未旋转 K 局部相对 RoPE + 2 NoPE Sinks 支持数小时不重置状态；首包 `7` 帧（75 ms）在首个文本块内出声，稳态切回 `16` 帧 |
-| **延迟与速度** | 目标纯 CPU `RTF < 0.10`、`TTFA < 150 ms`（同口径 2 线程 W8A32 实测 `a11` 较 `a10` 端到端 `RTF` 再降 `9%`、声码器流式加速 `17–23%`） |
+| **延迟与速度** | 目标纯 CPU `RTF < 0.10`、`TTFA < 150 ms`（同口径 2 线程实测 `a11.1` 声码器较 `a10` 提速 **`26.6%`**，`RTF 0.0208` vs `0.0284`） |
 | **数据与训练控时** | **严格控量（12–25 小时黄金单音色语料）**：商用友好优先 + Apache 2.0 大模型离线蒸馏造数，单卡数小时内收敛 |
 
 ---

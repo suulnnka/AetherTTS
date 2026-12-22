@@ -924,10 +924,10 @@ def main():
         cfg["chunk_num_sinks"] = int(cfg.get("chunk_num_sinks", 2))
         cfg["chunk_use_xsa"] = bool(cfg.get("chunk_use_xsa", True))
         cfg["vocoder_osc_mode"] = str(cfg.get("vocoder_osc_mode", "closed_form"))
-        cfg["vocoder_head_mode"] = str(cfg.get("vocoder_head_mode", "physics_a11"))
-        cfg["vocoder_ffn_mult"] = float(cfg.get("vocoder_ffn_mult", 2.5))
+        cfg["vocoder_head_mode"] = str(cfg.get("vocoder_head_mode", "free_a11"))
+        cfg["vocoder_ffn_mult"] = float(cfg.get("vocoder_ffn_mult", 3.0))
         print(
-            f"[Load] --dummy 模式：初始化随机权重 a11 "
+            f"[Load] --dummy 模式：初始化随机权重 a11.1 "
             f"(lang={eff_lang}, C={cfg['chunk_attn_size']}, L={dummy_la}, L0={dummy_la0}, W={dummy_w}, "
             f"sinks={cfg['chunk_num_sinks']}, xsa={cfg['chunk_use_xsa']}) "
             f"与 CausalVocosLite (dim={cfg['vocoder_dim']}, mult={cfg['vocoder_ffn_mult']:g}, osc={cfg['vocoder_osc_mode']}, head={cfg['vocoder_head_mode']})"
@@ -964,8 +964,8 @@ def main():
                 use_chirp=bool(cfg.get("vocoder_chirp", True)),
                 osc_mode=cfg["vocoder_osc_mode"],
                 head_mode=cfg["vocoder_head_mode"],
-                ffn_mult=(cfg["vocoder_ffn_mult"] if cfg["vocoder_head_mode"] == "physics_a11" else 3.0),
-            ).float().eval()
+                ffn_mult=cfg["vocoder_ffn_mult"],
+            ).eval()
             teacher_voc.set_mel_stats(
                 np.full(cfg["n_mels"], -4.5, dtype=np.float32),
                 np.full(cfg["n_mels"], 2.2, dtype=np.float32),
@@ -1071,7 +1071,7 @@ def main():
         )
         is_a11_voc = (
             getattr(teacher_voc, "osc_mode", "chebyshev") == "closed_form"
-            or getattr(teacher_voc, "head_mode", "free_a9") == "physics_a11"
+            or getattr(teacher_voc, "head_mode", "free_a9") in ("free_a11", "physics_a11")
         )
         arch_tag = (
             (orig_ac_ckpt.get("arch_tag") if isinstance(orig_ac_ckpt, dict) else None)

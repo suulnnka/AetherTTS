@@ -72,10 +72,10 @@
 # 0) 门禁自检（数秒）
 python scripts/aethertts_phase1.py --selftest --skip-pip
 
-# 1) 中文单语全量训练（a11 默认：sinks=2, xsa=True, closed_form, physics_a11）
+# 1) 中文单语全量训练（a11.1 默认：sinks=2, xsa=True, closed_form, free_a11, ffn_mult=3.0, GTA@75% p=0.25）
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 
-# 2) 英文单语全量训练（ljspeech 自动启用 C=4, L=12, L0=6, W=72 + a11）
+# 2) 英文单语全量训练（ljspeech 自动启用 C=4, L=12, L0=6, W=72 + a11.1）
 python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --batch-size 64 --root ./aethertts_exp --skip-pip
 
 # 3) 8 链路逐级隔离诊断（含新增 2-8 kHz 分音素类频谱平坦度审计）
@@ -86,3 +86,30 @@ python scripts/quantize_qad.py --root ./aethertts_exp --dataset bznsyp --profile
 # 英文：
 python scripts/quantize_qad.py --root ./aethertts_exp --dataset ljspeech --profile full_quality --out-dir ./onnx_export_en
 ```
+
+---
+
+## 4. `BZNSYP full_quality` 实测取证与 `a11.1` 修复记录（2026-12-22）
+
+### 4.1 初版 `a11` vs `a10` 实测现象与根因定位
+
+在 `BZNSYP`（10.39h，40k 声学 + 50k 声码器，61 句流式评测）实测中：
+
+- **声学模型 `a11` 显著领先**：即使训练中段因显存切换 `batch 64 → 32`（样本量仅 `a10` 的 `58%`），同一份预测谱经预训练 Vocos 渲染 `UTMOS_PreVocos` 仍达 **`3.239`**（`a10` `3.170`，`+0.069`），`Formant_Sharp` `0.777`（`a10` `0.726`），`Mod_93Hz` `0.0024`（`a10` `0.0036`），`val_dur_mae` `2.020`（`a10` `2.379`），CPU 2 线程整体加速 `22%`。
+- **自训声码器 `a11` 出现音质回退**：`UTMOS` `3.002`（`a10` `3.171`，`-0.169`）、`PESQ` `2.430`（`a10` `2.785`，`-0.355`）、`HF_2_8k_Diff` `0.0225`（`a10` `0.0180`），且 Stage 1 纯重建 mel 已落后 `0.02`、Stage 2 判别器 `loss_d` 从 `3.761` 持续跌至 `3.160`（`adv` 升至 `3.105`）。
+- **代码与数学取证确认的 5 个根因**：
+  1. `physics_a11` 固定随机相位噪声库 `noise_re/im` 的逐 bin 模长服从瑞利分布（`p90/p10 = 4.72×`，引入 `13.5 dB` 随机频点幅度抖动），且取消了噪声分支相位 `p_n`，导致塞音/塞擦音 `1–3 ms` 瞬态在 42.7 ms 窗内被抹平，直接拉低 Stage 1 重建、`PESQ` 与 `MER`，并给 `PeriodDisc`/`SpecDisc` 提供稳定破绽。
+  2. `closed_form` 几何衰减 `r^h`（`r ∈ [0.55, 0.96]`，初值 `0.865`）在高阶谐波过陡：`f0=220 Hz` 时 `4–8 kHz` 仅 `-27.5 dB`、`8–10.8 kHz` 仅 `-48.6 dB`（`f0=130 Hz` 时达 `-43.6 / -81.0 dB`），超出声道滤波器增益上限，直接导致 `HF_2_8k_Diff` 恶化。
+  3. 声码器生成器容量收紧（`ffn_mult 3.0 → 2.5`、头层 `128` 维瓶颈 + `±π/2` 相位上限 + `0.08 * res_p_h²` 惩罚）面对未缩减的 8 判别器，导致 GAN 失衡。
+  4. 训练脚本两处逻辑问题：`loss_d_val >= 0.05` 将 8 判别器总和（平衡点 `4.0`）误当单判别器均值，护栏全程死代码；Stage 2 在 `50%` 处提前混入 `35%` GTA 导致后期 mel 剧烈抖动（`0.363–0.395`）。
+  5. 两处声学侧小瑕疵：评测表 `infer_params_m` 遗漏剔除 `align_aux_head.` 导致误报 `5.37M`（真实推理参数 `5.15M`）；`prosody_delta_std_loss` 放大共享 `f0_uv_predictor` 的 F0 梯度，使 `val_uv` 停在 `0.16`（`a10` `0.13`）。
+
+### 4.2 `a11.1` 修复清单与实测验证
+
+| 模块 | `a11.1` 修复方案 | 验证结果 |
+| :--- | :--- | :--- |
+| **`StreamingISTFTHead`** | 新增并默认 `head_mode="free_a11"`：全容量 `4×513` 自由复频头恢复塞音瞬态相位 `p_n` 与无界声道相位 `p_h` + 保留结构性 DC/Nyquist 置零（移除 `noise_pos` 状态与噪声/最小相位常量表；仍完整兼容 `free_a9` 与 `physics_a11`） | DC/Nyquist 泄漏严格 `0.0`；`vocoder_step.int8` 仅 `6.40 MB`（三段总计 **`11.71 MB`** 与 `a10` 持平） |
+| **`CausalHarmonicSource`** | `closed_form` 改为**音高无关频域衰减** `α = 0.06 + 0.54·σ(raw_r - ln 2) ∈ [0.06, 0.60] Np/kHz`（初值 `0.24 Np/kHz ≈ -2.08 dB/kHz`），`r = exp(-α·f0/1000).clamp(0.70, 0.988)` + 无抵消误差分母 `(1-r)² + 4r·sin²(θ/2)` | 全音域 `4–8 kHz ≈ -4.4 dB` 精准对齐 `a10` 且补齐男声 `8–10.8 kHz`；FP32 误差 `< 1e-5`；`COLA = 2.56e-06`、`GlideCoh = 1.000` |
+| **声码器主干与 Stage 2** | 恢复 `vocoder_ffn_mult = 3.0`（`6.36M`）；判别器护栏改为单判别器均值 `loss_d_mean >= 0.25`（8 判别器总和 `>= 2.0`）；恢复 Stage 2 末 `25%`（`vocoder_gta_start_ratio = 0.75`）混入 `25%` GTA；`vocoder_rms_weight` 调柔为 `0.2`（Stage 1 `0.5`） | 2 线程 CPU 声码器 `RTF = 0.0208`（较 `a10` `0.0284` 仍提速 **`26.6%`**，较 `a11` `0.0197` 仅差 `2.4 ms/2.13s`） |
+| **声学与加载器修复** | `loss_uv` 权重 `0.25 → 0.35`；评测表 `infer_params_m` 剔除 `align_aux_head.`；`export_onnx.py` 加载声码器时保留 `harm_source` 的 `float64` 相位缓冲（消除 `.float()` 截断带来的 `7e-6` 偏差） | `a11.1` / `physics_a11` / `a10` 三模式 `--selftest`、ONNX 导出（ZH/EN/compat）及 W8A32-QAD（`w_SNR=120.0 dB`、`mel_MAE=0.00000`、`voc_SNR=94.1 dB`）全通过，权重重载逐位 `diff = 0.0` |
+
