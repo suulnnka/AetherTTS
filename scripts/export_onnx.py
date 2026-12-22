@@ -208,13 +208,8 @@ def load_acoustic_model(ckpt_path: Path):
     first_lookahead = int(ckpt.get("first_lookahead", cfg.get("text_first_lookahead", lookahead)))
     state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
 
-    # 自动识别 a11 (NoPE Sinks + XSA) vs 历史 a9/a10 权重，100% 向后兼容
-    if "backbone.layers.0.sink_k" in state_dict:
-        num_sinks = int(state_dict["backbone.layers.0.sink_k"].shape[2])
-        use_xsa = bool(cfg.get("chunk_use_xsa", True))
-    else:
-        num_sinks = 0
-        use_xsa = bool(cfg.get("chunk_use_xsa", False))
+    # 自动识别 a11 (NoPE Sinks + XSA) vs 历史 a9/a10 权重，100% 向后兼容（唯一口径见 lib.chunk_attn_flags_from_ckpt）
+    num_sinks, use_xsa = lib.chunk_attn_flags_from_ckpt(ckpt)
 
     model = lib.AetherAcousticModel(
         vocab_size=len(vocab),

@@ -225,15 +225,10 @@ class AetherTTS:
         self.frontend = lib.FRONTEND
         self.acoustic_path, self.arch_tag, self.step = ac_path, ck.get("arch_tag"), ck.get("step")
 
-        # 结构参数全部取自 checkpoint 自带的 cfg 与权重键自动探测，不受 AETHER_* 环境变量影响（兼容 a9/a10/a11）
+        # 结构参数全部取自 checkpoint 自带的 cfg、顶层 use_xsa 字段与权重键自动探测，不受 AETHER_* 环境变量影响（兼容 a9/a10/a11）
         ac_sd = ck["model"]
         first_la = int(ck.get("first_lookahead", cfg.get("text_first_lookahead", ck["lookahead"])))
-        if "backbone.layers.0.sink_k" in ac_sd:
-            num_sinks = int(ac_sd["backbone.layers.0.sink_k"].shape[2])
-            use_xsa = bool(cfg.get("chunk_use_xsa", True))
-        else:
-            num_sinks = 0
-            use_xsa = bool(cfg.get("chunk_use_xsa", False))
+        num_sinks, use_xsa = lib.chunk_attn_flags_from_ckpt(ck)
         self.acoustic = lib.AetherAcousticModel(
             vocab_size=len(ck["vocab"]), backbone_type=ck["backbone_type"], d_model=cfg["d_model"],
             n_mels=cfg["n_mels"], k_left=cfg["k_left"], lookahead=ck["lookahead"],

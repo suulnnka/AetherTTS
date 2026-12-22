@@ -12,7 +12,7 @@
 
 | 升级项 | `a10` 现状 | `a11` 升级方案 | 预期收益 |
 | :--- | :--- | :--- | :--- |
-| **NoPE Attention Sinks** | 仅有限滑窗 KV Cache（`W=48/72`） | `ChunkLookaheadLayer` 每层前置 `num_sinks=2` 个**不加 RoPE** 的可学习虚拟 Sink KV（`sink_k/v`），始终可见且不占 KV Cache 长度 | 长句与多句连续流式不重置状态时消除注意力权重坍缩；仅增 `2.5K` 参数，KV Cache 尺寸零变化 |
+| **NoPE Attention Sinks** | 仅有限滑窗 KV Cache（`W=48/72`） | `ChunkLookaheadLayer` 每层前置 `num_sinks=2` 个**不加 RoPE** 的可学习虚拟 Sink KV（`sink_k/v`），始终可见且不占 KV Cache 长度 | 长句与多句连续流式不重置状态时消除注意力权重坍缩；仅增 `5.1K` 参数（5 层 × `k/v` × 4 头 × 2 × 64 维），KV Cache 尺寸零变化 |
 | **Exclusive Self-Attention (XSA)** | 标准滑窗自注意力 | 注意力输出在 FP32 下正交剔除自身 Value 分量 `y - (y·v / (v·v + 1e-6))·v`（`use_xsa=True`） | 强迫有限滑窗注意力头专注聚合邻居上下文，提升多音字消歧、三声变调与英文重音语调；零新增参数、流式↔离线逐位等价 |
 | **韵律差分 + 动态范围损失** | `F0` / `Energy` 纯帧级 L1 | `prosody_delta_std_loss`：`L1 + 0.35 * Δt_L1 + 0.35 * per_utt_std_L1`（`F0` 仅浊音掩码 + 句末/疑问感叹加权），日志与 `best.pt` 仍汇报纯净 `base_l1` | 消除 L1 回归导致的平调与重音压扁，让声调转折和重音起伏更贴近真人 |
 
@@ -48,7 +48,8 @@
   - `ChunkAttn Parallel+LongRoPE (sinks=2, xsa=True)`：`Fwd=7.15e-07`、`Grad=2.29e-05`、`T=605 Diff=1.19e-06`、`EN(L12/L0=6, W72)=9.54e-07`、`Leak=0.0`
   - `CausalVocosLite+Phys (a11)`：`5.14M`、`OLA rms=7.43e-05`、`Carrier=1.1e-06`、`COLA=3.64e-06`、**`GlideCoh=1.000`**
   - `a11 Phys/Sink/XSA/GTA Gate`：`pitch_out grad == 0`、`tilt/vt/bap grad > 0`、最小相位倒谱严格因果（`<1e-10`）且符号验证通过、**结构性 DC/Nyquist 泄漏严格为 `0.0`**、`prosody_delta_std_loss` 全有限、GT-F0 GTA 校验通过
-  - **加载器 XSA/Sinks/FFN 回归校验**：`aethertts_infer.py`、`diagnose_phase1.py` 与 `export_onnx.py` 统一读取 `chunk_use_xsa` 并自动探测 `ffn_mult`，推理与导出加载结果误差 `0.0`
+  - **加载器 XSA/Sinks/FFN 回归校验**：XSA 零参数、`strict` 加载查不出训练↔推理不一致，因此训练器与 QAD 保存器把 `num_sinks` / `use_xsa` 作为 checkpoint 顶层字段显式落盘，`aethertts_infer.py`、`diagnose_phase1.py`、`export_onnx.py` 与 `quantize_qad.py` 统一经 `lib.chunk_attn_flags_from_ckpt` 解析（历史 `a9/a10` 与早期 a11 checkpoint 回退为权重键 + `cfg` 推断，`arch_tag` 为 `a9/a10` 时强制关闭 XSA）；`ffn_mult` 按权重形状自动探测，推理与导出加载结果误差 `0.0`
+  - `CausalVocosLite (a11.1)`：`6.36M`、`OLA rms=2.19e-05`、`Carrier=5.3e-07`（门禁抽样固定种子；门限 `max(5e-6, 2e-5·|spec|max)` 相对载波峰值，闭式解在 CPU 上批量/单帧 sigmoid 相差 <=1 ulp 经 `pow(r, k)` 与闭式分母放大后绝对误差随抽样波动，旧绝对门限 `5e-6` 约三分之一的抽样会误报）、`COLA=2.56e-06`、**`GlideCoh=1.000`**
 
 ### 2.2 同口径 `a10` vs `a11` CPU 2 线程流式实测（`T=53, F=300 = 3.20s`，10 次中位数）
 
@@ -73,6 +74,7 @@
 python scripts/aethertts_phase1.py --selftest --skip-pip
 
 # 1) 中文单语全量训练（a11.1 默认：sinks=2, xsa=True, closed_form, free_a11, ffn_mult=3.0, GTA@75% p=0.25）
+#    可选：--vocoder-batch-size 16 覆写声码器 batch（默认按显存 8/16/24）；--vocoder-compile-disc 让 Stage 2 判别器前向走 torch.compile CUDA Graph（约 1.3x，bf16 舍入级数值差异，失败自动回退 eager）
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 
 # 2) 英文单语全量训练（ljspeech 自动启用 C=4, L=12, L0=6, W=72 + a11.1）
