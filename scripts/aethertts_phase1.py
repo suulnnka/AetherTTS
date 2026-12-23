@@ -39,14 +39,14 @@ _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11.1 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9", "physics_a11"], help="StreamingISTFTHead 模式（a11.1 默认 free_a11）.")
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
-_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（默认按显存自动：>=22GB 为 24，>=14GB 为 16，其余 8）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
+_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%，上限 48）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
 _AP.add_argument("--vocoder-compile-disc", action="store_true", help="声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，消除逐算子 CPU 发射开销（实验性：bf16 舍入级数值差异，轨迹与 eager 不同；编译/调用失败自动回退 eager）.")
 _AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
 _AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
 _AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
-_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64）；训练步数按 steps_ref_batch/bs 等比缩放（full_quality 基准 bs=64），样本总量不变.")
+_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64；不指定时按显存推算，预计峰值含 MelGAN 阶段不超过显存 90%，上限 256；bs 只取 2 的幂或 3x2 的幂）；训练步数按 steps_ref_batch/bs 等比缩放（full_quality 基准 bs=64），样本总量不变.")
 _AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末段混入 GT-F0 对齐 GTA 预测 Mel 的概率（a11.1 默认 0.25；0 表示关闭）.")
 _AP.add_argument("--gta-start-ratio", type=float, default=None, help="声码器 Stage 2 开始混入 GTA 的进度比例（a11.1 默认 0.75，即末 25% 低 LR 精调）.")
 _AP.add_argument("--backup-steps", type=int, default=1000)
@@ -330,6 +330,7 @@ CFG = {
     "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),    # a11.1: Stage 2 温和 Log-RMS 响度锚定，防削波同时不压抑局部瞬态动态
     "vocoder_batch_size": int(os.environ.get("AETHER_VOCODER_BATCH", "0")),  # 可选：声码器训练 batch_size 覆写（0 = 按显存自动：>=22GB 24 / >=14GB 16 / 其余 8）
     "vocoder_compile_disc": os.environ.get("AETHER_VOCODER_COMPILE_DISC", "0") == "1",  # 可选：Stage 2 判别器前向 torch.compile(reduce-overhead / CUDA Graph)，默认关闭
+    "vram_cap_ratio": float(os.environ.get("AETHER_VRAM_CAP", "0.90")),  # 显存上限比例：各阶段 batch size 按预计峰值不超过 显存 x 该比例 推算（默认 90%）
     "mel_gan_disc_pad_multiple": int(os.environ.get("AETHER_MELGAN_DISC_PAD", "64")),  # MelGAN 判别器输入时间轴补零到的帧数倍数（0 关闭）：形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次
     "vocoder_wss_weight": float(os.environ.get("AETHER_VOCODER_WSS_W", "0.0")),    # 可选冻结 WeSpeaker 声纹余弦损失（Phase 2 双语推荐 1.0）
     "vocoder_wss_every": int(os.environ.get("AETHER_VOCODER_WSS_EVERY", "4")),     # 间隔步执行 WSS 降低显存与耗时
@@ -358,7 +359,11 @@ if _bs_override:
     CFG["batch_size"] = int(_bs_override)
 # 样本预算恒定：声学训练步数与 batch 成反比（基准 = profile 的 steps_ref_batch 对应的 acoustic_steps）。
 # --batch-size 32 即得 2 倍步数，与基准配方保持同一样本口径；学习率日程、MelGAN 介入比例与验证节奏均由缩放后的步数推导。
-CFG["acoustic_steps_eff"] = max(1, round(CFG["acoustic_steps"] * float(CFG["steps_ref_batch"]) / float(max(1, CFG["batch_size"]))))
+def _apply_acoustic_batch(bs):
+    """声学 batch size 确定后调用（显式指定或按显存推算）：同步有效步数，样本预算恒定。"""
+    CFG["batch_size"] = int(bs)
+    CFG["acoustic_steps_eff"] = max(1, round(CFG["acoustic_steps"] * float(CFG["steps_ref_batch"]) / float(max(1, int(bs)))))
+_apply_acoustic_batch(CFG["batch_size"])
 
 CFG["run_suffix"] = f"{CFG['dataset_source']}_{CFG['profile']}_{ARCH_TAG}"
 CFG["acoustic_suffix"] = f"{CFG['run_suffix']}_fL{CFG['frame_lookahead']}"
@@ -389,7 +394,9 @@ print(f"Storage Root  : {STORAGE_ROOT}")
 print(f"Local Work    : {LOCAL_WORK}")
 if os.environ.get("HF_ENDPOINT"):
     print(f"HF Endpoint   : {os.environ['HF_ENDPOINT']}")
-print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={CFG['batch_size']} | steps={CFG['acoustic_steps_eff']} (基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放)")
+_bs_hdr = CFG['batch_size'] if (_bs_override or not torch.cuda.is_available()) else 'auto'
+_st_hdr = CFG['acoustic_steps_eff'] if (_bs_override or not torch.cuda.is_available()) else 'auto'
+print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={_bs_hdr} | steps={_st_hdr}（基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放；未显式指定时按显存推算，见 [Batch Plan]）")
 print(f"Backup Cadence: every {BACKUP_EVERY_STEPS} steps or {BACKUP_EVERY_MINUTES:.1f} min (+ milestone every {SAVE_MILESTONE_EVERY} steps + SIGTERM/Ctrl+C emergency save)")
 print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, mult={CFG['vocoder_ffn_mult']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
 print(f"Active Route  : {[x[0] for x in EXPERIMENTS]}")
@@ -5193,6 +5200,61 @@ class BucketBatchSampler:
         return max(1, (len(self.lengths) + self.batch_size - 1) // self.batch_size)
 
 
+# ==============================================================================
+# 显存预算：按显存提前推算各阶段 batch size（预计峰值不超过 显存 x vram_cap_ratio，默认 90%）
+# 系数为本机实测（RTX 5060 Laptop 8GB、bf16 autocast、PyTorch 分配器峰值预留量，单位 GiB）：
+#   声学训练（含 MelGAN 判别器，按最长语句的最坏批次）：0.12 + bs * 2.1e-3 * 最长语句音素数
+#     （实测每样本占用随语句长度线性增长；按音素数归一后 L12/W72 与 L8/W48 两个配置的系数相差 <5%，取较大者）
+#   声学 GTA 导出（纯推理）：0.12 + bs * 0.023
+#   声码器训练（分段定长，含编译判别器）：bs * 0.154
+# 另加 PyTorch 分配器之外的占用（CUDA 上下文、cuDNN/cuBLAS 句柄、其他进程）：取实测值与 0.6 GiB 的较大者。
+# 显式指定的 --batch-size / --vocoder-batch-size 始终优先，预计峰值超过上限时给出警告。
+# ==============================================================================
+VRAM_TOTAL_GIB = torch.cuda.get_device_properties(0).total_memory / 2**30 if torch.cuda.is_available() else 0.0
+VRAM_CAP_GIB = VRAM_TOTAL_GIB * float(CFG.get("vram_cap_ratio", 0.90))
+# 各阶段 bs 上限（可用 AETHER_ACOUSTIC_BS_MAX / AETHER_VOCODER_BS_MAX 覆写）。步数按基准 bs 等比缩放，bs 越大更新次数越少：
+# 声码器是 GAN 训练，bs 过大时判别器/生成器交替更新次数不足（bs=48 时 GAN 阶段已降到 7000 步），故上限明显低于声学。
+ACOUSTIC_BS_MAX = int(os.environ.get("AETHER_ACOUSTIC_BS_MAX", "256"))
+VOCODER_BS_MAX = int(os.environ.get("AETHER_VOCODER_BS_MAX", "48"))
+GTA_BS_MAX = ACOUSTIC_BS_MAX
+
+
+def vram_overhead_gib():
+    """PyTorch 分配器之外的显存占用：CUDA 上下文、cuDNN/cuBLAS 句柄，以及驱动能报告的其他进程占用。"""
+    if not torch.cuda.is_available():
+        return 0.0
+    _free_b, _total_b = torch.cuda.mem_get_info()
+    return max(0.6, (_total_b - _free_b) / 2**30 - torch.cuda.memory_reserved() / 2**30)
+
+
+def fit_batch_size(per_sample: float, fixed: float, bs_max: int, name: str, bs_override: int = 0):
+    """返回预计峰值不超过显存上限的最大 batch size（只取 2 的幂或 3x2 的幂：1,2,3,4,6,8,12,16,24,32,48,64...），并打印预计峰值。"""
+    if not torch.cuda.is_available():
+        return int(bs_override)
+    _avail = VRAM_CAP_GIB - vram_overhead_gib() - fixed
+    _raw = int(_avail / max(per_sample, 1e-6))
+    _cands = [c for _k in range(0, 9) for c in (2 ** _k, 3 * 2 ** _k)]  # 2 的幂与 3x2 的幂
+    _bs = int(max([c for c in _cands if c <= _raw and c <= bs_max] or [1]))
+    if bs_override:
+        _bs = int(bs_override)
+    _est = fixed + _bs * per_sample + vram_overhead_gib()
+    _warn = "" if _est <= VRAM_CAP_GIB + 1e-9 else f"  [WARN: 超过显存上限 {VRAM_CAP_GIB:.2f} GiB，可能 OOM]"
+    print(f"[Batch Plan] {name}: bs={_bs}{'（显式指定）' if bs_override else ''} | 预计峰值 {_est:.2f} GiB / 上限 {VRAM_CAP_GIB:.2f} GiB（显存 {VRAM_TOTAL_GIB:.1f} GiB 的 {CFG.get('vram_cap_ratio', 0.90):.0%}）{_warn}", flush=True)
+    return _bs
+
+
+# 声学训练：以训练集中最长语句（帧数最大）的音素数推算最坏批次的峰值（MelGAN 阶段）
+if torch.cuda.is_available():
+    _longest = max(DATASET_META["train"], key=lambda _e: int(_e.get("n_frames", 1)))
+    try:
+        _long_phones = int(torch.load(_longest["feat_path"], map_location="cpu", weights_only=False)["phoneme_ids"].numel())
+    except Exception:
+        _long_phones = max(8, int(_longest.get("n_frames", 200)) // 9)
+    _ac_bs = fit_batch_size(2.1e-3 * max(_long_phones, 8), 0.12, ACOUSTIC_BS_MAX, f"声学训练（含 MelGAN；最长语句 {_longest.get('n_frames', '?')} 帧 / {_long_phones} 音素）", int(_bs_override) if _bs_override else 0)
+    _apply_acoustic_batch(max(1, min(_ac_bs, len(DATASET_META["train"]))))
+    print(f"[Batch Plan] 声学训练步数: {CFG['acoustic_steps_eff']}（基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放）", flush=True)
+
+
 train_loader = DataLoader(
     AcousticDataset(DATASET_META["train"]),
     batch_sampler=BucketBatchSampler(DATASET_META["train"], batch_size=CFG["batch_size"], drop_last=True, seed=CFG["seed"]),
@@ -5767,7 +5829,7 @@ def build_gta_mel_cache(acoustic_model: AetherAcousticModel, entries: list, gta_
 
     print(f"[GTA Export] 正在用主力声学模型导出 {len(entries)} 条帧对齐 GTA 预测谱供声码器 Stage 2 闭环精调...", flush=True)
     acoustic_model.eval()
-    gta_bs = min(64, max(16, CFG["batch_size"] * 2))
+    gta_bs = fit_batch_size(0.023, 0.12, GTA_BS_MAX, "GTA 导出（纯推理）") if torch.cuda.is_available() else max(1, min(16, CFG["batch_size"]))
     gta_loader = DataLoader(
         AcousticDataset(entries),
         batch_size=gta_bs, shuffle=False,
@@ -5811,7 +5873,8 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     opt_d = torch.optim.AdamW(disc.parameters(), lr=CFG["lr_vocoder"], betas=(0.8, 0.99))
 
     # 声码器 batch：--vocoder-batch-size 覆写（CFG.vocoder_batch_size > 0），否则按显存档位自动
-    voc_bs = int(CFG.get("vocoder_batch_size", 0) or 0) or (24 if GPU_MEM_GB >= 22 else (16 if GPU_MEM_GB >= 14 else 8))
+    _voc_bs_override = int(CFG.get("vocoder_batch_size", 0) or 0)
+    voc_bs = fit_batch_size(0.154, 0.0, VOCODER_BS_MAX, "声码器训练（分段定长）", _voc_bs_override) if torch.cuda.is_available() else (_voc_bs_override or 8)
     # 样本预算恒定：步数与 batch 成反比（基准为 bs=8 时 profile 设定的 Stage1/Stage2 步数）。
     # 大 batch 不放大训练样本量与墙钟时间，并与 bs=8 训出的历史结果（a10 / a11 首轮）保持同一样本口径；
     # 学习率日程与 GTA 切入点均由缩放后的步数推导。
