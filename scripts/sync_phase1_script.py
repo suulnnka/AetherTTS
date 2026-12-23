@@ -133,7 +133,7 @@ _AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy
 _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11.1 默认 closed_form）.")
 _AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9", "physics_a11"], help="StreamingISTFTHead 模式（a11.1 默认 free_a11）.")
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
-_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%，上限 48）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
+_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%，默认上限 16 以保证 GAN 更新步数）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
 _AP.add_argument("--vocoder-compile-disc", action="store_true", help="声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，消除逐算子 CPU 发射开销（实验性：bf16 舍入级数值差异，轨迹与 eager 不同；编译/调用失败自动回退 eager）.")
 _AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
 _AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")

@@ -250,7 +250,7 @@ class AetherTTS:
         osc_mode = "closed_form" if "harm_source.tilt_head.weight" in voc_sd else "chebyshev"
         if "head.vt_head.weight" in voc_sd:
             head_mode = "physics_a11"
-        elif osc_mode == "closed_form" or str(cfg.get("vocoder_head_mode", "")) == "free_a11":
+        elif osc_mode == "closed_form":
             head_mode = "free_a11"
         else:
             head_mode = "free_a9"

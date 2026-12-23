@@ -76,12 +76,12 @@ python scripts/aethertts_phase1.py --selftest --skip-pip
 # 1) 中文单语全量训练（a11.1 默认：sinks=2, xsa=True, closed_form, free_a11, ffn_mult=3.0, GTA@75% p=0.25）
 #    不指定 --batch-size / --vocoder-batch-size 时，脚本按显存提前推算各阶段 batch size：预计峰值 = 实测系数 x bs + 固定开销 + CUDA 上下文，不超过 显存 x 90%（AETHER_VRAM_CAP 可改），bs 只取 2 的幂或 3x2 的幂；
 #    声学按训练集最长语句的最坏批次（含 MelGAN 判别器）估算，上限 256（AETHER_ACOUSTIC_BS_MAX）；GTA 导出同声学；
-#    声码器上限 48（AETHER_VOCODER_BS_MAX）：步数按 8/bs 缩放，bs 过大时 GAN 交替更新次数不足。显式指定的值始终优先，超过上限会警告
+#    声码器默认上限 16（AETHER_VOCODER_BS_MAX 可覆写）：步数按 8/bs 缩放，防止 GAN 交替更新步数被砍得过少；续训检测到未完结 latest.pt 时自动锁定原 bs。显式指定的值始终优先，超过上限会警告
 #    声学 --batch-size 同样按 bs=64 基准等比缩放步数（如 bs=32 → 80000 步，样本总量与 40000 步 x 64 一致）
 #    声学 MelGAN 判别器输入默认按 64 帧分桶补零、各层输出在原长度右侧清零并按原长度切片（数学等价）：输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次；实测变长输入时判别器步 ~1.8 s → ~0.22 s
 #    （该判别器是 GPU 计算受限，torch.compile / CUDA Graph 实测无收益，故不提供编译开关）；可选：--melgan-disc-pad 0 关闭分桶
 #    全局 cudnn.benchmark 现默认关闭（变长输入下每个新长度每个卷积都要重搜算法，单个卷积首调用 ~0.47 s vs 已知长度 11 ms；进程每次启动后前几千步因此偏慢）；--cudnn-benchmark 可恢复
-#    可选：--vocoder-batch-size 16 覆写声码器 batch（默认按显存 8/16/24；步数按 8/bs 等比缩放，如 bs=16 时为 4000+21000 步，样本总量不变）；--vocoder-compile-disc 让 Stage 2 判别器前向走 torch.compile CUDA Graph（约 1.3x，bf16 舍入级数值差异，失败自动回退 eager）
+#    可选：--vocoder-batch-size 8/16 覆写声码器 batch（步数按 8/bs 等比缩放，如 bs=16 时为 4000+21000 步，样本总量不变）；--vocoder-compile-disc 让 Stage 2 判别器前向走 torch.compile CUDA Graph（约 1.3x，bf16 舍入级数值差异，前/反向失败自动回退 eager）
 python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --batch-size 64 --root ./aethertts_exp --skip-pip
 
 # 2) 英文单语全量训练（ljspeech 自动启用 C=4, L=12, L0=6, W=72 + a11.1）

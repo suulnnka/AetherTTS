@@ -255,7 +255,7 @@ def load_vocoder_model(voc_ckpt_path: Path, cfg: dict):
     osc_mode = "closed_form" if "harm_source.tilt_head.weight" in sd else "chebyshev"
     if is_physics_a11:
         head_mode = "physics_a11"
-    elif osc_mode == "closed_form" or str(cfg.get("vocoder_head_mode", "")) == "free_a11":
+    elif osc_mode == "closed_form":
         head_mode = "free_a11"
     else:
         head_mode = "free_a9"
@@ -1613,7 +1613,7 @@ def main():
                 osc_mode=args.dummy_vocoder_osc,
                 head_mode=args.dummy_vocoder_head,
                 ffn_mult=dummy_ffn_mult,
-            ).float().eval()
+            ).eval()
             vocoder_model.set_mel_stats(np.full(cfg["n_mels"], -4.5, dtype=np.float32), np.full(cfg["n_mels"], 2.2, dtype=np.float32))
         stats = {
             "mel_mean": [-4.5] * cfg["n_mels"],
