@@ -670,10 +670,10 @@ def _harmonic_oscillate_onnx(
         cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
         cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
         if raw_r is not None:
-            alpha = 0.06 + 0.54 * torch.sigmoid(raw_r.float() - 0.6931472)
+            alpha = 0.14 + 0.46 * torch.sigmoid(raw_r.float() - 1.2809338)
         else:
             alpha = torch.full_like(k_int, 0.24)
-        r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.988)
+        r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.968)
         one_m_r = 1.0 - r
         r2 = r * r
         rk = torch.pow(r, k_int)

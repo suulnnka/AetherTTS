@@ -3157,12 +3157,12 @@ class CausalHarmonicSource(nn.Module):
 
         if self.osc_mode == "closed_form":
             with torch.autocast(f0_in.device.type, enabled=False):
-                # a11.1: 音高无关频域衰减 α ∈ [0.06, 0.60] Np/kHz（初值 0.24 Np/kHz ≈ -2.08 dB/kHz，全音域精准匹配 a10 4–8 kHz 能量且补全男声 8–10.8 kHz）
+                # a11.2: 音高无关频域衰减 α ∈ [0.14, 0.60] Np/kHz（初值仍为 0.24 Np/kHz ≈ -2.08 dB/kHz，收紧下界与 r 上界 0.968 以抑制 6–12 kHz 过亮与低 F0 零相位脉冲削波）
                 if raw_r is not None:
-                    alpha = 0.06 + 0.54 * torch.sigmoid(raw_r.float() - 0.6931472)
+                    alpha = 0.14 + 0.46 * torch.sigmoid(raw_r.float() - 1.2809338)
                 else:
                     alpha = torch.full((B, C, 1), 0.24, device=f0_in.device, dtype=torch.float32)
-                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.988)
+                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.968)
                 one_m_r = 1.0 - r
                 r2 = r * r
                 rk = torch.pow(r, k_int)
@@ -3265,19 +3265,23 @@ class CausalVocosLite(nn.Module):
     def _norm_input(self, mel: torch.Tensor) -> torch.Tensor:
         return (mel - self.mel_mean.to(mel.dtype)) / self.mel_std.to(mel.dtype)
 
-    def forward_with_aux(self, mel: torch.Tensor, f0_override: torch.Tensor = None, uv_override: torch.Tensor = None, return_head_aux: bool = False):
+    def forward_with_aux(self, mel: torch.Tensor, f0_override: torch.Tensor = None, uv_override: torch.Tensor = None, return_head_aux: bool = False, blocks_fn=None):
         x = self._norm_input(mel)
         h = self.norm_in(self.embed(x).transpose(1, 2))
         harm_in, harm_spec, log_f0_pred, uv_logit = self.harm_source(h, f0_override=f0_override, uv_override=uv_override)
         # 严格保持 pitch_out 梯度隔离：传递给物理噪声/Creak 门控的 uv_prob 已 detach
         uv_eff = uv_override.float() if uv_override is not None else torch.sigmoid(uv_logit.detach().float())
         h = h + harm_in
-        for blk in self.blocks:
-            h = blk(h)
+        if blocks_fn is not None:
+            h_out = blocks_fn(h)
+        else:
+            for blk in self.blocks:
+                h = blk(h)
+            h_out = self.norm_out(h)
         if return_head_aux:
-            wav, head_aux = self.head(self.norm_out(h), harm_spec=harm_spec, return_aux=True, uv_prob=uv_eff)
+            wav, head_aux = self.head(h_out, harm_spec=harm_spec, return_aux=True, uv_prob=uv_eff)
             return wav, log_f0_pred, uv_logit, head_aux
-        wav = self.head(self.norm_out(h), harm_spec=harm_spec, uv_prob=uv_eff)
+        wav = self.head(h_out, harm_spec=harm_spec, uv_prob=uv_eff)
         return wav, log_f0_pred, uv_logit
 
     def forward(self, mel: torch.Tensor) -> torch.Tensor:
@@ -3496,3 +3500,12 @@ def vocoder_head_reg_loss(head_aux: dict, uv_gt: torch.Tensor, n_fft: int = 1024
 
 def count_params_m(model: nn.Module) -> float:
     return sum(p.numel() for p in model.parameters()) / 1e6
+
+def _make_adamw(params, **kwargs):
+    """CUDA 上默认启用 fused=True（单 kernel 合并更新，数学完全等价）；不支持的环境自动回退标准 AdamW。"""
+    if torch.cuda.is_available() and "fused" not in kwargs:
+        try:
+            return torch.optim.AdamW(params, fused=True, **kwargs)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, **kwargs)
