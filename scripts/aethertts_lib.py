@@ -2227,13 +2227,17 @@ class _MelPatchSubDisc(nn.Module):
         layers.append(wn(nn.Conv2d(chs[-1], 1, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))))
         self.convs = nn.ModuleList(layers)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, valid_lens=None):
         fmap = []
         h = x
         for i, conv in enumerate(self.convs):
             h = conv(h)
             if i < len(self.convs) - 1:
                 h = F.leaky_relu(h, 0.2)
+            if valid_lens is not None and i < len(self.convs) - 1:
+                # 输入被补零到固定桶时，把每层输出在未补零长度右侧的部分清零，恢复"隐式零补边"的语义：
+                # 否则输入补零区经卷积产生的边界响应会逐层向右扩散，与不补零的前向在边界处不一致
+                h = h * (torch.arange(h.shape[-1], device=h.device) < int(valid_lens[i])).to(h.dtype)
             fmap.append(h)
         return h.flatten(1, -1), fmap
 
@@ -2244,8 +2248,10 @@ class MelPatchDiscriminator(nn.Module):
     - 分支 2（多帧协同发音判别器）：大感受野 2D 卷积捕捉跨帧起振瞬态与音节动态起伏。
     配合 Feature Matching 在硬对齐锁定后介入，从根源打破纯 L1 回归导致的 Mel 过平滑与发闷感。"""
 
-    def __init__(self):
+    def __init__(self, pad_multiple: int = 64):
         super().__init__()
+        # 输入时间轴补零到的帧数倍数：形状从"每批一个"收敛到每 N 帧一桶，cudnn 选算法 / 建执行计划只按桶付一次（0 关闭）
+        self.pad_multiple = max(0, int(pad_multiple))
         self.discs = nn.ModuleList([
             _MelPatchSubDisc(
                 kernels=[(5, 3), (5, 3), (3, 3), (3, 3)],
@@ -2256,6 +2262,27 @@ class MelPatchDiscriminator(nn.Module):
                 strides=[(2, 2), (2, 2), (2, 1), (1, 1)],
             ),
         ])
+
+    @staticmethod
+    def _time_lens(sub: _MelPatchSubDisc, t: int):
+        """子判别器各卷积层输出的时间轴长度（只由核宽 / 步长 / 补零决定）。"""
+        outs = []
+        for conv in sub.convs:
+            k, s, p = conv.kernel_size[1], conv.stride[1], conv.padding[1]
+            t = (t + 2 * p - k) // s + 1
+            outs.append(int(t))
+        return outs
+
+    def _slice_time(self, sub: _MelPatchSubDisc, t_in: int, t_pad: int, ro, rf, fo, ff):
+        """把按 t_pad 补零算出的输出切回未补零（t_in）时的时间范围；末层展平输出按 [B, C*H, T] 还原后切片。"""
+        lens, pad_lens = self._time_lens(sub, t_in), self._time_lens(sub, t_pad)
+        w = pad_lens[-1]
+        assert rf[-1].shape[-1] == w and ff[-1].shape[-1] == w, "BUG: MelPatchDiscriminator output length mismatch"
+        ro = ro.reshape(ro.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        fo = fo.reshape(fo.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        rf = [f[..., :n] for f, n in zip(rf, lens)]
+        ff = [f[..., :n] for f, n in zip(ff, lens)]
+        return ro, rf, fo, ff
 
     def forward(self, mel_real: torch.Tensor, mel_fake: torch.Tensor, mel_mask: torch.Tensor = None, no_grad_real: bool = False, n_mels_valid: int = None):
         # 严格将 padding 帧与超带宽无效高频 bin（如 LJSpeech >11kHz 悬崖）在真/假 Mel 上同步清零，杜绝判别器作弊或浪费容量
@@ -2270,14 +2297,25 @@ class MelPatchDiscriminator(nn.Module):
             fmask = (torch.arange(mel_real.shape[1], device=mel_real.device) < int(n_mels_valid)).to(mel_real.dtype).view(1, 1, -1, 1)
             xr = xr * fmask
             xf = xf * fmask
+        # 时间轴按 pad_multiple 补零到固定桶（补的是已被掩码清零的静音帧）：
+        # 每层输出在原长度右侧清零（恢复隐式零补边）、算完再按各层原时间长度切回：逐元素等价于不补零的前向，
+        # 但输入形状从"每批一个"收敛到每桶一个，cudnn 选算法 / 建执行计划只按桶付一次（变长输入时判别器更新步会慢一个数量级）。
+        t_in = int(xr.shape[-1])
+        t_pad = ((t_in + self.pad_multiple - 1) // self.pad_multiple) * self.pad_multiple if self.pad_multiple > 0 else t_in
+        if t_pad > t_in:
+            xr = F.pad(xr, (0, t_pad - t_in))
+            xf = F.pad(xf, (0, t_pad - t_in))
         ro_l, fo_l, rf_l, ff_l = [], [], [], []
         for d in self.discs:
+            vl = self._time_lens(d, t_in) if t_pad > t_in else None
             if no_grad_real:
                 with torch.no_grad():
-                    ro, rf = d(xr)
+                    ro, rf = d(xr, valid_lens=vl)
             else:
-                ro, rf = d(xr)
-            fo, ff = d(xf)
+                ro, rf = d(xr, valid_lens=vl)
+            fo, ff = d(xf, valid_lens=vl)
+            if vl is not None:
+                ro, rf, fo, ff = self._slice_time(d, t_in, t_pad, ro, rf, fo, ff)
             ro_l.append(ro); fo_l.append(fo); rf_l.append(rf); ff_l.append(ff)
         return ro_l, fo_l, rf_l, ff_l
 

@@ -41,6 +41,8 @@ _AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9",
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
 _AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（默认按显存自动：>=22GB 为 24，>=14GB 为 16，其余 8）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
 _AP.add_argument("--vocoder-compile-disc", action="store_true", help="声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，消除逐算子 CPU 发射开销（实验性：bf16 舍入级数值差异，轨迹与 eager 不同；编译/调用失败自动回退 eager）.")
+_AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
+_AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
 _AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
@@ -97,6 +99,10 @@ if _ARGS.vocoder_batch_size is not None:
     _os.environ["AETHER_VOCODER_BATCH"] = str(_ARGS.vocoder_batch_size)
 if _ARGS.vocoder_compile_disc:
     _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
+if _ARGS.melgan_disc_pad is not None:
+    _os.environ["AETHER_MELGAN_DISC_PAD"] = str(_ARGS.melgan_disc_pad)
+if _ARGS.cudnn_benchmark:
+    _os.environ["AETHER_CUDNN_BENCHMARK"] = "1"
 if _ARGS.dropout is not None:
     _os.environ["AETHER_DROPOUT"] = str(_ARGS.dropout)
 if _ARGS.mel_gan_adv is not None:
@@ -181,7 +187,7 @@ for p in [
 if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = os.environ.get("AETHER_CUDNN_BENCHMARK", "0") == "1"  # 默认关闭：变长输入下每个新长度、每个卷积都要重搜算法（实测单个卷积首调用 ~0.47 s，已知长度 11 ms）；--cudnn-benchmark 开启
 
 # ==============================================================================
 # 2) 用户核心配置区（单语独立训练：中文 C=4/L=8/W=48；英文 ljspeech 自动切换 C=4/L=14/W=72）
@@ -324,6 +330,7 @@ CFG = {
     "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),    # a11.1: Stage 2 温和 Log-RMS 响度锚定，防削波同时不压抑局部瞬态动态
     "vocoder_batch_size": int(os.environ.get("AETHER_VOCODER_BATCH", "0")),  # 可选：声码器训练 batch_size 覆写（0 = 按显存自动：>=22GB 24 / >=14GB 16 / 其余 8）
     "vocoder_compile_disc": os.environ.get("AETHER_VOCODER_COMPILE_DISC", "0") == "1",  # 可选：Stage 2 判别器前向 torch.compile(reduce-overhead / CUDA Graph)，默认关闭
+    "mel_gan_disc_pad_multiple": int(os.environ.get("AETHER_MELGAN_DISC_PAD", "64")),  # MelGAN 判别器输入时间轴补零到的帧数倍数（0 关闭）：形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次
     "vocoder_wss_weight": float(os.environ.get("AETHER_VOCODER_WSS_W", "0.0")),    # 可选冻结 WeSpeaker 声纹余弦损失（Phase 2 双语推荐 1.0）
     "vocoder_wss_every": int(os.environ.get("AETHER_VOCODER_WSS_EVERY", "4")),     # 间隔步执行 WSS 降低显存与耗时
     "mel_gan_start_ratio": 0.50,                                                   # a10: 硬对齐锁定后平滑介入训练期 2D Mel Patch 判别器
@@ -2631,13 +2638,17 @@ class _MelPatchSubDisc(nn.Module):
         layers.append(wn(nn.Conv2d(chs[-1], 1, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))))
         self.convs = nn.ModuleList(layers)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, valid_lens=None):
         fmap = []
         h = x
         for i, conv in enumerate(self.convs):
             h = conv(h)
             if i < len(self.convs) - 1:
                 h = F.leaky_relu(h, 0.2)
+            if valid_lens is not None and i < len(self.convs) - 1:
+                # 输入被补零到固定桶时，把每层输出在未补零长度右侧的部分清零，恢复"隐式零补边"的语义：
+                # 否则输入补零区经卷积产生的边界响应会逐层向右扩散，与不补零的前向在边界处不一致
+                h = h * (torch.arange(h.shape[-1], device=h.device) < int(valid_lens[i])).to(h.dtype)
             fmap.append(h)
         return h.flatten(1, -1), fmap
 
@@ -2648,8 +2659,10 @@ class MelPatchDiscriminator(nn.Module):
     - 分支 2（多帧协同发音判别器）：大感受野 2D 卷积捕捉跨帧起振瞬态与音节动态起伏。
     配合 Feature Matching 在硬对齐锁定后介入，从根源打破纯 L1 回归导致的 Mel 过平滑与发闷感。"""
 
-    def __init__(self):
+    def __init__(self, pad_multiple: int = 64):
         super().__init__()
+        # 输入时间轴补零到的帧数倍数：形状从"每批一个"收敛到每 N 帧一桶，cudnn 选算法 / 建执行计划只按桶付一次（0 关闭）
+        self.pad_multiple = max(0, int(pad_multiple))
         self.discs = nn.ModuleList([
             _MelPatchSubDisc(
                 kernels=[(5, 3), (5, 3), (3, 3), (3, 3)],
@@ -2660,6 +2673,27 @@ class MelPatchDiscriminator(nn.Module):
                 strides=[(2, 2), (2, 2), (2, 1), (1, 1)],
             ),
         ])
+
+    @staticmethod
+    def _time_lens(sub: _MelPatchSubDisc, t: int):
+        """子判别器各卷积层输出的时间轴长度（只由核宽 / 步长 / 补零决定）。"""
+        outs = []
+        for conv in sub.convs:
+            k, s, p = conv.kernel_size[1], conv.stride[1], conv.padding[1]
+            t = (t + 2 * p - k) // s + 1
+            outs.append(int(t))
+        return outs
+
+    def _slice_time(self, sub: _MelPatchSubDisc, t_in: int, t_pad: int, ro, rf, fo, ff):
+        """把按 t_pad 补零算出的输出切回未补零（t_in）时的时间范围；末层展平输出按 [B, C*H, T] 还原后切片。"""
+        lens, pad_lens = self._time_lens(sub, t_in), self._time_lens(sub, t_pad)
+        w = pad_lens[-1]
+        assert rf[-1].shape[-1] == w and ff[-1].shape[-1] == w, "BUG: MelPatchDiscriminator output length mismatch"
+        ro = ro.reshape(ro.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        fo = fo.reshape(fo.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        rf = [f[..., :n] for f, n in zip(rf, lens)]
+        ff = [f[..., :n] for f, n in zip(ff, lens)]
+        return ro, rf, fo, ff
 
     def forward(self, mel_real: torch.Tensor, mel_fake: torch.Tensor, mel_mask: torch.Tensor = None, no_grad_real: bool = False, n_mels_valid: int = None):
         # 严格将 padding 帧与超带宽无效高频 bin（如 LJSpeech >11kHz 悬崖）在真/假 Mel 上同步清零，杜绝判别器作弊或浪费容量
@@ -2674,14 +2708,25 @@ class MelPatchDiscriminator(nn.Module):
             fmask = (torch.arange(mel_real.shape[1], device=mel_real.device) < int(n_mels_valid)).to(mel_real.dtype).view(1, 1, -1, 1)
             xr = xr * fmask
             xf = xf * fmask
+        # 时间轴按 pad_multiple 补零到固定桶（补的是已被掩码清零的静音帧）：
+        # 每层输出在原长度右侧清零（恢复隐式零补边）、算完再按各层原时间长度切回：逐元素等价于不补零的前向，
+        # 但输入形状从"每批一个"收敛到每桶一个，cudnn 选算法 / 建执行计划只按桶付一次（变长输入时判别器更新步会慢一个数量级）。
+        t_in = int(xr.shape[-1])
+        t_pad = ((t_in + self.pad_multiple - 1) // self.pad_multiple) * self.pad_multiple if self.pad_multiple > 0 else t_in
+        if t_pad > t_in:
+            xr = F.pad(xr, (0, t_pad - t_in))
+            xf = F.pad(xf, (0, t_pad - t_in))
         ro_l, fo_l, rf_l, ff_l = [], [], [], []
         for d in self.discs:
+            vl = self._time_lens(d, t_in) if t_pad > t_in else None
             if no_grad_real:
                 with torch.no_grad():
-                    ro, rf = d(xr)
+                    ro, rf = d(xr, valid_lens=vl)
             else:
-                ro, rf = d(xr)
-            fo, ff = d(xf)
+                ro, rf = d(xr, valid_lens=vl)
+            fo, ff = d(xf, valid_lens=vl)
+            if vl is not None:
+                ro, rf, fo, ff = self._slice_time(d, t_in, t_pad, ro, rf, fo, ff)
             ro_l.append(ro); fo_l.append(fo); rf_l.append(rf); ff_l.append(ff)
         return ro_l, fo_l, rf_l, ff_l
 
@@ -4510,9 +4555,15 @@ def run_architecture_and_streaming_tests():
     _mm_g = torch.arange(96)[None, :] < _ml[:, None]
     _m_real_a = _mel.clone(); _m_real_b = _mel.clone(); _m_real_b[1, :, 72:] = 999.0
     _m_fake = torch.zeros(2, CFG["n_mels"], 96, requires_grad=True)
-    _ro_a, _fo_a, _, _ = md_g(_m_real_a, _m_fake, mel_mask=_mm_g)
+    _ro_a, _fo_a, _rf_a, _ff_a = md_g(_m_real_a, _m_fake, mel_mask=_mm_g)
     _ro_b, _, _, _ = md_g(_m_real_b, _m_fake.detach(), mel_mask=_mm_g)
     assert all(torch.equal(a, b) for a, b in zip(_ro_a, _ro_b)), "BUG: MelPatchDiscriminator leaked padded frames!"
+    # 分桶补零（默认 64 帧）与不补零的前向逐元素等价（容差内）：验证输出按原时间长度切片正确
+    _md_np = MelPatchDiscriminator(pad_multiple=0).train(); _md_np.load_state_dict(md_g.state_dict())
+    _ro_n, _fo_n, _rf_n, _ff_n = _md_np(_m_real_a, _m_fake.detach(), mel_mask=_mm_g)
+    _flat = lambda ro, fo, rf, ff: ro + fo + [f for _l in rf for f in _l] + [f for _l in ff for f in _l]
+    for _a, _b in zip(_flat(_ro_a, _fo_a, _rf_a, _ff_a), _flat(_ro_n, _fo_n, _rf_n, _ff_n)):
+        assert _a.shape == _b.shape and torch.allclose(_a.float(), _b.float(), atol=1e-4, rtol=2e-2), "BUG: bucket-padded MelPatchDiscriminator differs from unpadded!"
     _l_md = sum(f.pow(2).mean() for f in _fo_a)
     _l_md.backward()
     assert torch.isfinite(_l_md) and torch.isfinite(_m_fake.grad).all(), "NaN grad on zero mel in MelPatchDiscriminator!"
@@ -4526,7 +4577,7 @@ def run_architecture_and_streaming_tests():
     _pl_z, _ = prosody_delta_std_loss(_pr_z, torch.zeros(2, 16), torch.zeros(2, 16, dtype=torch.bool))
     _pl_z.backward()
     assert torch.isfinite(_pl_z) and torch.isfinite(_pr_z.grad).all(), "NaN grad in prosody_delta_std_loss on empty mask!"
-    print(f"  [PASS] {'a11 Phys/Sink/XSA/GTA Gate':26s} | pitch grad=0 | tilt/vt/bap grad>0 | MelDisc exact | delta_std finite | GTA OK")
+    print(f"  [PASS] {'a11 Phys/Sink/XSA/GTA Gate':26s} | pitch grad=0 | tilt/vt/bap grad>0 | MelDisc exact/bucket | delta_std finite | GTA OK")
     print("=" * 72)
 
 
@@ -5320,7 +5371,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
     # a10: 训练期双尺度 2D Mel Patch 判别器（硬对齐锁定后 step_ratio >= 0.50 介入，推理/ONNX 零参数零开销）
     use_mel_gan = (CFG.get("mel_gan_adv_weight", 0.0) > 0.0) or (CFG.get("mel_gan_fm_weight", 0.0) > 0.0)
     mel_gan_start = float(CFG.get("mel_gan_start_ratio", 0.50))
-    mel_disc = MelPatchDiscriminator().to(DEVICE) if use_mel_gan else None
+    mel_disc = MelPatchDiscriminator(pad_multiple=int(CFG.get("mel_gan_disc_pad_multiple", 64))).to(DEVICE) if use_mel_gan else None
     opt_md = torch.optim.AdamW(mel_disc.parameters(), lr=CFG.get("lr_mel_disc", 2e-4), betas=(0.8, 0.99)) if use_mel_gan else None
     md_total_steps = max(1, int(total_steps * (1.0 - mel_gan_start)))
     sched_md = (
@@ -5501,6 +5552,10 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
                 if use_mel_gan and cur_ratio >= mel_gan_start:
                     gan_scale = min(1.0, (cur_ratio - mel_gan_start) / 0.15)
                     mel_mask_b = torch.arange(mels.shape[-1], device=DEVICE)[None, :] < m_lens[:, None]
+                    # 判别器输入已按固定帧桶补零（形状有限）：仅在这两段判别器前向里开启 cudnn 自动选算法，每桶只付一次搜索；
+                    # 生成器的变长卷积仍沿用全局设置（AETHER_CUDNN_BENCHMARK），避免每个新批次长度都重搜。
+                    _cudnn_bench_prev = torch.backends.cudnn.benchmark
+                    torch.backends.cudnn.benchmark = True
                     # 1) Mel 判别器更新步
                     opt_md.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
@@ -5529,6 +5584,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
                         m_adv_val = float(loss_m_adv.item())
                         loss = loss + gan_scale * (CFG["mel_gan_adv_weight"] * loss_m_adv + CFG["mel_gan_fm_weight"] * loss_m_fm)
                     finally:
+                        torch.backends.cudnn.benchmark = _cudnn_bench_prev
                         for _p in mel_disc.parameters():
                             _p.requires_grad_(True)
 
