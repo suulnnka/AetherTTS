@@ -40,8 +40,11 @@ _AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebysh
 _AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9", "physics_a11"], help="StreamingISTFTHead 模式（a11.1 默认 free_a11）.")
 _AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
 _AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%，默认上限 16 以保证 GAN 更新步数）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
+_AP.add_argument("--vocoder-s1-batch-size", type=int, default=None, help="可选覆写声码器 Stage 1（纯重建无判别器）batch_size（默认 0 自动：显存 >=6GB 时取 32，否则跟随 voc_bs）。步数按 8/s1_bs 等比缩放，零 GAN 更新损失、吞吐最高约 3.5x.")
 _AP.add_argument("--vocoder-compile-disc", action="store_true", help="（兼容保留，现已默认开启）声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，编译/调用失败自动回退 eager.")
 _AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
+_AP.add_argument("--melgan-disc-ch", default=None, help="MelGAN 判别器 4 层卷积通道数（逗号分隔，默认 16,32,64,64；旧版为 32,64,128,128）。推理零开销，缩小宽度可把判别器耗时砍半.")
+_AP.add_argument("--melgan-g-every", type=int, default=None, help="MelGAN 生成器侧对抗+FM 损失每隔多少步执行一次（默认 0 跟随 --disc-update-every / AETHER_DISC_UPDATE_EVERY，通常为 2；设为 1 恢复每步执行）。按步距等比缩放损失权重以保持期望梯度一致.")
 _AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
 _AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
@@ -97,10 +100,16 @@ if _ARGS.vocoder_rms_weight is not None:
     _os.environ["AETHER_VOCODER_RMS_W"] = str(_ARGS.vocoder_rms_weight)
 if _ARGS.vocoder_batch_size is not None:
     _os.environ["AETHER_VOCODER_BATCH"] = str(_ARGS.vocoder_batch_size)
+if _ARGS.vocoder_s1_batch_size is not None:
+    _os.environ["AETHER_VOCODER_S1_BS"] = str(_ARGS.vocoder_s1_batch_size)
 if _ARGS.vocoder_compile_disc:
     _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
 if _ARGS.melgan_disc_pad is not None:
     _os.environ["AETHER_MELGAN_DISC_PAD"] = str(_ARGS.melgan_disc_pad)
+if _ARGS.melgan_disc_ch is not None:
+    _os.environ["AETHER_MELGAN_DISC_CH"] = str(_ARGS.melgan_disc_ch)
+if _ARGS.melgan_g_every is not None:
+    _os.environ["AETHER_MELGAN_G_EVERY"] = str(_ARGS.melgan_g_every)
 if _ARGS.cudnn_benchmark:
     _os.environ["AETHER_CUDNN_BENCHMARK"] = "1"
 if _ARGS.dropout is not None:
@@ -250,6 +259,7 @@ else:
 # 3) 训练策略：声码器训练引入 OLA 边缘裁剪 (512 采样)、Log-RMS 响度锚定、Stage 2 后半程 35% GT-F0 对齐 GTA 混合与判别器坍缩护栏。
 ARCH_TAG = "a11"
 DATASET_CACHE_VER = "v5"  # a10 升级 v5：FFT-YIN CMNDF + NACF + 频谱高低频比真清浊音特征缓存（本地复用已下载原始音频 ~1 分钟重建）
+EN_G2P_VER = "clause_v1"  # 英文子句级 g2p_en + 连字符切词缓存标识（仅作用于走 g2p_en 的数据集，不影响 bznsyp_v5_pool）
 FIXED_VAL_UTTS = 100
 
 SKIP_IF_DONE = True
@@ -329,6 +339,7 @@ CFG = {
     "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "free_a11"),        # a11.1: 全容量 4x513 自由复频头（保留爆破音瞬态独立相位）+ 结构性 DC/Nyquist 置零
     "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),    # a11.1: Stage 2 温和 Log-RMS 响度锚定，防削波同时不压抑局部瞬态动态
     "vocoder_batch_size": int(os.environ.get("AETHER_VOCODER_BATCH", "0")),  # 可选：声码器训练 batch_size 覆写（0 = 按显存自动：>=22GB 24 / >=14GB 16 / 其余 8）
+    "vocoder_s1_batch_size": int(os.environ.get("AETHER_VOCODER_S1_BS", "0")),  # 可选：声码器 Stage 1（纯重建无判别器）batch_size（0 = 显存>=6GB自动取32，否则跟随 voc_bs）
     "vocoder_compile_disc": os.environ.get("AETHER_VOCODER_COMPILE_DISC", "1") != "0",  # 默认开启：Stage 2 判别器前向 torch.compile(reduce-overhead / CUDA Graph)，失败自动回退 eager
     "vocoder_compile_backbone": os.environ.get("AETHER_VOCODER_COMPILE_BACKBONE", "1") != "0",  # 默认开启：声码器纯实数 ConvNeXt 主干 torch.compile(default / Triton 融合)，避免与判别器 CUDA Graph 冲突，失败自动回退 eager
     "disc_update_every": max(1, int(os.environ.get("AETHER_DISC_UPDATE_EVERY", "2"))),  # 默认每 2 步更新一次判别器（声学 MelGAN + 声码器 Stage 2 通用 Lazy D-update）
@@ -336,6 +347,8 @@ CFG = {
     "vocoder_ema_decay": float(os.environ.get("AETHER_VOCODER_EMA_DECAY", "0.999")),  # 声码器 Stage 2 生成器 EMA 衰减系数（消除末段 GTA 单步波动）
     "vram_cap_ratio": float(os.environ.get("AETHER_VRAM_CAP", "0.90")),  # 显存上限比例：各阶段 batch size 按预计峰值不超过 显存 x 该比例 推算（默认 90%）
     "mel_gan_disc_pad_multiple": int(os.environ.get("AETHER_MELGAN_DISC_PAD", "64")),  # MelGAN 判别器输入时间轴补零到的帧数倍数（0 关闭）：形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次
+    "mel_gan_disc_channels": tuple(int(x.strip()) for x in os.environ.get("AETHER_MELGAN_DISC_CH", "16,32,64,64").split(",") if x.strip()),  # 默认紧凑宽度 (16,32,64,64)，较旧版 (32,64,128,128) D 步提速约 2x，推理零开销
+    "mel_gan_g_every": max(0, int(os.environ.get("AETHER_MELGAN_G_EVERY", "0"))),  # MelGAN G 侧对抗+FM 步距（0=跟随 disc_update_every=2；按步距缩放损失保持期望梯度一致）
     "vocoder_wss_weight": float(os.environ.get("AETHER_VOCODER_WSS_W", "0.0")),    # 可选冻结 WeSpeaker 声纹余弦损失（Phase 2 双语推荐 1.0）
     "vocoder_wss_every": int(os.environ.get("AETHER_VOCODER_WSS_EVERY", "4")),     # 间隔步执行 WSS 降低显存与耗时
     "mel_gan_start_ratio": 0.50,                                                   # a10: 硬对齐锁定后平滑介入训练期 2D Mel Patch 判别器
@@ -402,7 +415,7 @@ _bs_hdr = CFG['batch_size'] if (_bs_override or not torch.cuda.is_available()) e
 _st_hdr = CFG['acoustic_steps_eff'] if (_bs_override or not torch.cuda.is_available()) else 'auto'
 print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={_bs_hdr} | steps={_st_hdr}（基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放；未显式指定时按显存推算，见 [Batch Plan]）")
 print(f"Backup Cadence: every {BACKUP_EVERY_STEPS} steps or {BACKUP_EVERY_MINUTES:.1f} min (+ milestone every {SAVE_MILESTONE_EVERY} steps + SIGTERM/Ctrl+C emergency save)")
-print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, mult={CFG['vocoder_ffn_mult']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
+print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, mult={CFG['vocoder_ffn_mult']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']}(ch={','.join(str(x) for x in CFG['mel_gan_disc_channels'])},g={CFG['mel_gan_g_every'] or CFG['disc_update_every']}) | GTA={CFG['vocoder_gta_prob']:.0%}")
 print(f"Active Route  : {[x[0] for x in EXPERIMENTS]}")
 print("=" * 72)
 
@@ -1375,10 +1388,12 @@ class BilingualPhonemeFrontend:
     def _en_word_to_phonemes_and_bounds(self, word: str, first_bound: int = 4):
         phs = []
         en_g2p = _get_en_g2p()
+        parts = [p for p in re.split(r"-+", word) if p.strip("'")] or [word]
         if en_g2p is not None:
-            for p in en_g2p(word):
-                if f"en_{p}" in self.tok2id:
-                    phs.append(f"en_{p}")
+            for part in parts:
+                for p in en_g2p(part):
+                    if f"en_{p}" in self.tok2id:
+                        phs.append(f"en_{p}")
         if not phs:
             # 极简字母级回退（无 g2p_en 环境保底不崩）
             fallback_map = {"a": "AE1", "e": "EH1", "i": "IH1", "o": "AA1", "u": "AH1"}
@@ -1388,6 +1403,52 @@ class BilingualPhonemeFrontend:
                     phs.append(f"en_{ap}")
         bounds = [(first_bound if i == 0 else 0) for i in range(len(phs))]
         return phs, bounds
+
+    def _en_clause_to_phonemes_and_bounds(self, words: list, first_bounds: list):
+        """按英文子句一次性调用 g2p_en 以保留整句 POS 词性消歧，并在送入前拆开连字符复合词
+        （避免 g2p_en 剥离连字符后误拼如 sixty-three -> SIXTRITHE、follow-up -> FOLLOWSP）。
+        若词组切分数量与输入不一致，则仅对该子句安全回退逐词路径，确保 boundary_ids 永不错位。"""
+        en_g2p = _get_en_g2p()
+        if en_g2p is not None and words:
+            expanded = []
+            part_meta = []  # (orig_word_idx, is_word_start)
+            for wi, w in enumerate(words):
+                parts = [p for p in re.split(r"-+", w) if p.strip("'")]
+                if not parts:
+                    parts = [w]
+                for pi, part in enumerate(parts):
+                    expanded.append(part)
+                    part_meta.append((wi, pi == 0))
+            groups = []
+            cur = []
+            for p in en_g2p(" ".join(expanded)):
+                if p == " ":
+                    if cur:
+                        groups.append(cur)
+                        cur = []
+                elif f"en_{p}" in self.tok2id:
+                    cur.append(f"en_{p}")
+            if cur:
+                groups.append(cur)
+            if len(groups) == len(expanded):
+                phs, bds = [], []
+                word_has_ph = [False] * len(words)
+                for grp, (wi, _is_start) in zip(groups, part_meta):
+                    for tok in grp:
+                        phs.append(tok)
+                        if not word_has_ph[wi]:
+                            bds.append(first_bounds[wi])
+                            word_has_ph[wi] = True
+                        else:
+                            bds.append(0)
+                if all(word_has_ph):
+                    return phs, bds
+        phs, bds = [], []
+        for w, fb in zip(words, first_bounds):
+            w_phs, w_bds = self._en_word_to_phonemes_and_bounds(w, first_bound=fb)
+            phs.extend(w_phs)
+            bds.extend(w_bds)
+        return phs, bds
 
     def parse_bznsyp_prosody(self, text_with_prosody: str, line_py: str):
         """逐字符儿化感知解析标贝标注：100% 保留句中逗号/分号停顿，并把 #1/#2/#3 韵律边界按等级无损映射为 boundary_ids
@@ -1476,12 +1537,27 @@ class BilingualPhonemeFrontend:
             pattern = re.compile(rf"([\u4e00-\u9fff]+|[A-Za-z][A-Za-z'\-]*|[{re.escape(_BZ_MARK_CHARS)}]|[,\.\?!;:])")
             pending_b = 4  # 句首视为语调短语首
             en_clause_words = 0
+            en_buf_words, en_buf_bounds = [], []
+
+            def _flush_en():
+                if not en_buf_words:
+                    return
+                phs, bds = self._en_clause_to_phonemes_and_bounds(en_buf_words, en_buf_bounds)
+                for ph, bd in zip(phs, bds):
+                    tokens.append(ph if ph in self.tok2id else "<unk>")
+                    langs.append(2)
+                    bounds.append(bd)
+                en_buf_words.clear()
+                en_buf_bounds.clear()
+
             for m in pattern.finditer(norm):
                 seg = m.group(0)
                 if seg in _BZ_MARK_CHARS:
+                    _flush_en()
                     if seg != _BZ_MARK["#4"]:
                         pending_b = max(pending_b, 2 + _BZ_MARK_CHARS.index(seg))
                 elif re.match(r"^[\u4e00-\u9fff]+$", seg):
+                    _flush_en()
                     phs, bds = self._zh_span_to_phonemes_and_bounds(seg, first_bound=pending_b)
                     for ph, bd in zip(phs, bds):
                         tokens.append(ph if ph in self.tok2id else "<unk>")
@@ -1493,18 +1569,17 @@ class BilingualPhonemeFrontend:
                     core = seg.strip("'-").lower()
                     promoted = (pending_b == 2 and en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
                     first_b = 3 if promoted else pending_b
-                    phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=first_b)
-                    for ph, bd in zip(phs, bds):
-                        tokens.append(ph if ph in self.tok2id else "<unk>")
-                        langs.append(2)
-                        bounds.append(bd)
+                    en_buf_words.append(seg)
+                    en_buf_bounds.append(first_b)
                     en_clause_words = 1 if promoted else (en_clause_words + 1)
                     pending_b = 2
                 else:
+                    _flush_en()
                     if seg in self.tok2id:
                         tokens.append(seg); langs.append(0); bounds.append(0)
                     pending_b = 4  # 标点之后视为语调短语首
                     en_clause_words = 0
+            _flush_en()
 
         tokens.append("<eos>")
         langs.append(0)
@@ -2415,12 +2490,61 @@ def viterbi_monotonic_alignment_ref(attn_logprob: torch.Tensor, text_lens: torch
     return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
 
+_VITERBI_NUMBA_KERNEL = None
+try:
+    from numba import njit as _nb_njit, prange as _nb_prange
+
+    def _viterbi_numba_impl(lp, txt_np, mel_np):
+        B, F_max, T_max = lp.shape
+        attn_hard = np.zeros((B, F_max, T_max), dtype=np.float32)
+        durations = np.zeros((B, T_max), dtype=np.int64)
+        for b in _nb_prange(B):
+            Fm = mel_np[b]
+            Tm = txt_np[b]
+            if Fm <= 0 or Tm <= 0:
+                continue
+            if Fm > F_max:
+                Fm = F_max
+            if Tm > T_max:
+                Tm = T_max
+            dp = np.full((F_max, T_max), np.float32(-1e9), dtype=np.float32)
+            dp[0, 0] = lp[b, 0, 0]
+            for f in range(1, F_max):
+                dp[f, 0] = dp[f - 1, 0] + lp[b, f, 0]
+                t_hi = f + 1 if f + 1 < T_max else T_max
+                for t in range(1, t_hi):
+                    a = dp[f - 1, t]
+                    c = dp[f - 1, t - 1]
+                    dp[f, t] = (a if a >= c else c) + lp[b, f, t]
+            tb = Tm - 1
+            for f in range(Fm - 1, -1, -1):
+                durations[b, tb] += 1
+                attn_hard[b, f, tb] = 1.0
+                if f > 0 and tb > 0:
+                    if (dp[f - 1, tb - 1] > dp[f - 1, tb]) or (f <= tb):
+                        tb -= 1
+        return attn_hard, durations
+
+    try:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True, cache=True)(_viterbi_numba_impl)
+    except Exception:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True)(_viterbi_numba_impl)
+except Exception:
+    _VITERBI_NUMBA_KERNEL = None
+
+
 @torch.no_grad()
 def viterbi_monotonic_alignment(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_lens: torch.Tensor):
     B, F_max, T_max = attn_logprob.shape
     lp = attn_logprob.detach().cpu().float().numpy()
     mel_np = mel_lens.detach().cpu().numpy().astype(np.int64)
     txt_np = text_lens.detach().cpu().numpy().astype(np.int64)
+
+    if _VITERBI_NUMBA_KERNEL is not None and F_max > 0 and T_max > 0 and B > 0:
+        attn_hard, durations = _VITERBI_NUMBA_KERNEL(
+            np.ascontiguousarray(lp), np.ascontiguousarray(txt_np), np.ascontiguousarray(mel_np)
+        )
+        return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
     dp = np.full((B, F_max, T_max), -1e9, dtype=np.float32)
     if F_max > 0:
@@ -2638,10 +2762,11 @@ def mel_structure_loss(mel_pred: torch.Tensor, mel_gt: torch.Tensor, mel_mask: t
 class _MelPatchSubDisc(nn.Module):
     """单尺度 2D 频谱块判别器（仅声学训练期使用，推理/ONNX 完全剥离、零参数零延迟开销）。"""
 
-    def __init__(self, kernels, strides):
+    def __init__(self, kernels, strides, channels=(16, 32, 64, 64)):
         super().__init__()
         wn = getattr(nn.utils.parametrizations, "weight_norm", None) or nn.utils.weight_norm
-        chs = [1, 32, 64, 128, 128]
+        chs = [1] + [int(c) for c in channels]
+        assert len(chs) == len(kernels) + 1, f"channels length mismatch: {channels} vs kernels {len(kernels)}" 
         layers = []
         for idx, (k, s) in enumerate(zip(kernels, strides)):
             pad = (k[0] // 2, k[1] // 2)
@@ -2670,18 +2795,21 @@ class MelPatchDiscriminator(nn.Module):
     - 分支 2（多帧协同发音判别器）：大感受野 2D 卷积捕捉跨帧起振瞬态与音节动态起伏。
     配合 Feature Matching 在硬对齐锁定后介入，从根源打破纯 L1 回归导致的 Mel 过平滑与发闷感。"""
 
-    def __init__(self, pad_multiple: int = 64):
+    def __init__(self, pad_multiple: int = 64, channels=(16, 32, 64, 64)):
         super().__init__()
         # 输入时间轴补零到的帧数倍数：形状从"每批一个"收敛到每 N 帧一桶，cudnn 选算法 / 建执行计划只按桶付一次（0 关闭）
         self.pad_multiple = max(0, int(pad_multiple))
+        self.channels = tuple(int(c) for c in channels)
         self.discs = nn.ModuleList([
             _MelPatchSubDisc(
                 kernels=[(5, 3), (5, 3), (3, 3), (3, 3)],
                 strides=[(2, 1), (2, 1), (2, 2), (1, 1)],
+                channels=self.channels,
             ),
             _MelPatchSubDisc(
                 kernels=[(7, 5), (5, 5), (3, 3), (3, 3)],
                 strides=[(2, 2), (2, 2), (2, 1), (1, 1)],
+                channels=self.channels,
             ),
         ])
 
@@ -4705,6 +4833,41 @@ def _extract_single_item(args):
         except Exception:
             pass
         feat_file.unlink(missing_ok=True)
+    fb_dir = cfg_sub.get("audio_fallback_dir")
+    if fb_dir and pids:
+        fb_file = Path(fb_dir) / feat_file.name
+        if fb_file.exists():
+            try:
+                old = torch.load(fb_file, map_location="cpu", weights_only=False)
+                if "mel" in old and "uv" in old and "wav" in old and 4 <= len(pids) <= 240:
+                    n_frames = int(old["mel"].shape[-1])
+                    if n_frames >= len(pids) * 2:
+                        wav_t = decode_wav_tensor(old["wav"])
+                        dur_sec = float(wav_t.shape[0]) / cfg_sub["sample_rate"]
+                        if cfg_sub["min_audio_sec"] <= dur_sec <= cfg_sub["max_audio_sec"]:
+                            d = {
+                                "utt_id": it["utt_id"],
+                                "text": it["text"],
+                                "phoneme_ids": torch.tensor(pids, dtype=torch.long),
+                                "lang_ids": torch.tensor(lids, dtype=torch.long),
+                                "boundary_ids": torch.tensor(bids, dtype=torch.long),
+                                "mel": old["mel"],
+                                "log_f0": old["log_f0"],
+                                "log_energy": old["log_energy"],
+                                "uv": old["uv"],
+                                "wav": old["wav"],
+                            }
+                            atomic_torch_save(d, feat_file)
+                            return (
+                                it, feat_file_str, dur_sec,
+                                d["mel"].float().numpy(),
+                                d["log_f0"].float().numpy(),
+                                d["log_energy"].float().numpy(),
+                                d["uv"].float().numpy(),
+                                len(pids), n_frames,
+                            )
+            except Exception:
+                pass
     try:
         wav = load_and_normalize_wav(Path(it["wav_path"]), cfg_sub["sample_rate"])
     except Exception:
@@ -4740,11 +4903,13 @@ def _extract_single_item(args):
 
 def download_and_prepare_dataset(cfg):
     src = cfg["dataset_source"]
-    tag = f"{src}_{DATASET_CACHE_VER}_max{cfg['max_train_hours']}h"
+    _cache_ver = f"{DATASET_CACHE_VER}_{EN_G2P_VER}" if src in ("ljspeech", "custom_bilingual") else DATASET_CACHE_VER
+    tag = f"{src}_{_cache_ver}_max{cfg['max_train_hours']}h"
     storage_raw_dir = STORAGE_ROOT / "datasets" / "raw"
     local_raw_dir = LOCAL_WORK / "data" / src
-    # 所有档位共享同一个单样本 v3 特征池目录，避免 8h -> 20h 重复提取已有句子的特征！
-    shared_feat_dir = LOCAL_WORK / "cache" / f"{src}_{DATASET_CACHE_VER}_pool"
+    # 所有档位共享同一个单样本特征池目录，避免 8h -> 20h 重复提取已有句子的特征！
+    shared_feat_dir = LOCAL_WORK / "cache" / f"{src}_{_cache_ver}_pool"
+    audio_fallback_dir = (LOCAL_WORK / "cache" / f"{src}_{DATASET_CACHE_VER}_pool") if _cache_ver != DATASET_CACHE_VER else None
     local_feat_dir = LOCAL_WORK / "cache" / tag
     local_manifest = local_feat_dir / "manifest.json"
     storage_shards_dir = STORAGE_ROOT / "datasets" / f"{tag}_shards"
@@ -4932,6 +5097,8 @@ def download_and_prepare_dataset(cfg):
     cand_items = val_cands + train_pool[:est_train_needed]
 
     cfg_sub = {k: cfg[k] for k in ("sample_rate", "hop_length", "min_audio_sec", "max_audio_sec")}
+    if audio_fallback_dir is not None and audio_fallback_dir.exists():
+        cfg_sub["audio_fallback_dir"] = str(audio_fallback_dir)
     tasks = []
     for is_val_cand, it in [(True, x) for x in val_cands] + [(False, x) for x in train_pool[:est_train_needed]]:
         feat_file_str = str(shared_feat_dir / f"{it['utt_id']}.pt")
@@ -5031,7 +5198,7 @@ def download_and_prepare_dataset(cfg):
     total_hours = round((train_sec + sum(x["dur_sec"] for x in val_list)) / 3600.0, 3)
     meta = {
         "source": src,
-        "cache_version": DATASET_CACHE_VER,
+        "cache_version": _cache_ver,
         "total_hours": total_hours,
         "train_hours": round(train_sec / 3600.0, 3),
         "train_count": len(train_list),
@@ -5531,9 +5698,11 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
     # a10: 训练期双尺度 2D Mel Patch 判别器（硬对齐锁定后 step_ratio >= 0.50 介入，推理/ONNX 零参数零开销）
     use_mel_gan = (CFG.get("mel_gan_adv_weight", 0.0) > 0.0) or (CFG.get("mel_gan_fm_weight", 0.0) > 0.0)
     mel_gan_start = float(CFG.get("mel_gan_start_ratio", 0.50))
-    mel_disc = MelPatchDiscriminator(pad_multiple=int(CFG.get("mel_gan_disc_pad_multiple", 64))).to(DEVICE) if use_mel_gan else None
+    _md_chs = tuple(CFG.get("mel_gan_disc_channels", (16, 32, 64, 64)))
+    mel_disc = MelPatchDiscriminator(pad_multiple=int(CFG.get("mel_gan_disc_pad_multiple", 64)), channels=_md_chs).to(DEVICE) if use_mel_gan else None
     opt_md = _make_adamw(mel_disc.parameters(), lr=CFG.get("lr_mel_disc", 2e-4), betas=(0.8, 0.99)) if use_mel_gan else None
     md_every = max(1, int(CFG.get("disc_update_every", 2)))
+    md_g_every = max(1, int(CFG.get("mel_gan_g_every", 0) or md_every))
     md_total_steps = max(1, int(math.ceil(total_steps * (1.0 - mel_gan_start) / float(md_every))))
     sched_md = (
         torch.optim.lr_scheduler.LambdaLR(opt_md, lambda s: 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, float(s) / float(md_total_steps)))))
@@ -5562,13 +5731,16 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         if use_mel_gan and "mel_disc" in ckpt:
-            mel_disc.load_state_dict(ckpt["mel_disc"])
-            if "opt_md" in ckpt:
-                opt_md.load_state_dict(ckpt["opt_md"])
-            if "sched_md" in ckpt:
-                sched_md.load_state_dict(ckpt["sched_md"])
-            if "scaler_md" in ckpt:
-                scaler_md.load_state_dict(ckpt["scaler_md"])
+            try:
+                mel_disc.load_state_dict(ckpt["mel_disc"])
+                if "opt_md" in ckpt:
+                    opt_md.load_state_dict(ckpt["opt_md"])
+                if "sched_md" in ckpt:
+                    sched_md.load_state_dict(ckpt["sched_md"])
+                if "scaler_md" in ckpt:
+                    scaler_md.load_state_dict(ckpt["scaler_md"])
+            except RuntimeError as _e_md:
+                print(f"  [Warn] 断点 mel_disc 形状与当前通道 {_md_chs} 不匹配，仅重置判别器继续续训: {str(_e_md).splitlines()[0]}", flush=True)
         step = int(ckpt["step"])
         best_val_mel = float(ckpt.get("best_val_mel", float("inf")))
         # 旧断点没有推理路径选模分：置 inf，则续训后的首次验证即重新落盘 best.pt
@@ -5715,45 +5887,49 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
 
                 loss_md_t = None
                 if use_mel_gan and cur_ratio >= mel_gan_start:
-                    gan_scale = min(1.0, (cur_ratio - mel_gan_start) / 0.15)
-                    mel_mask_b = torch.arange(mels.shape[-1], device=DEVICE)[None, :] < m_lens[:, None]
-                    # 判别器输入已按固定帧桶补零（形状有限）：仅在判别器 D/G 两段内开启 cudnn 自动选算法，每桶只付一次搜索；
-                    # 外层 try/finally 保证第 1 步异常时也必恢复全局设置，避免泄漏到后续变长生成器卷积。
-                    _cudnn_bench_prev = torch.backends.cudnn.benchmark
-                    torch.backends.cudnn.benchmark = True
-                    try:
-                        # 1) Mel 判别器更新步（默认每 disc_update_every=2 步更新一次，减少算力并防止 D 过强；推迟 .item() 至日志步避免每步排空 GPU 流水线）
-                        if (step % md_every) == 0:
-                            opt_md.zero_grad(set_to_none=True)
-                            with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
-                                ro_m, fo_m, _, _ = mel_disc(mels, out["mel_pred"].detach(), mel_mask=mel_mask_b, n_mels_valid=n_mels_valid_disc)
-                                loss_md = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro_m, fo_m))
-                            loss_md_t = loss_md.detach()
-                            scaler_md.scale(loss_md).backward()
-                            scaler_md.unscale_(opt_md)
-                            torch.nn.utils.clip_grad_norm_(mel_disc.parameters(), 1.0)
-                            scaler_md.step(opt_md)
-                            scaler_md.update()
-                            sched_md.step()
-
-                        # 2) 生成器对抗锐化 + 特征匹配步（冻结判别器权重，零无用梯度开销）
-                        for _p in mel_disc.parameters():
-                            _p.requires_grad_(False)
+                    do_md_d = (step % md_every) == 0
+                    do_md_g = (step % md_g_every) == 0
+                    if do_md_d or do_md_g:
+                        gan_scale = min(1.0, (cur_ratio - mel_gan_start) / 0.15)
+                        mel_mask_b = torch.arange(mels.shape[-1], device=DEVICE)[None, :] < m_lens[:, None]
+                        # 判别器输入已按固定帧桶补零（形状有限）：仅在判别器 D/G 两段内开启 cudnn 自动选算法，每桶只付一次搜索；
+                        # 外层 try/finally 保证第 1 步异常时也必恢复全局设置，避免泄漏到后续变长生成器卷积。
+                        _cudnn_bench_prev = torch.backends.cudnn.benchmark
+                        torch.backends.cudnn.benchmark = True
                         try:
-                            with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
-                                _, fo_g, rf_g, ff_g = mel_disc(mels, out["mel_pred"], mel_mask=mel_mask_b, no_grad_real=True, n_mels_valid=n_mels_valid_disc)
-                                loss_m_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo_g)
-                                loss_m_fm = sum(
-                                    F.l1_loss(ff.float(), rf.float())
-                                    for rf_l, ff_l in zip(rf_g, ff_g)
-                                    for rf, ff in zip(rf_l[:-1], ff_l[:-1])
-                                )
-                            loss = loss + gan_scale * (CFG["mel_gan_adv_weight"] * loss_m_adv + CFG["mel_gan_fm_weight"] * loss_m_fm)
+                            # 1) Mel 判别器更新步（默认每 disc_update_every=2 步更新一次，减少算力并防止 D 过强；推迟 .item() 至日志步避免每步排空 GPU 流水线）
+                            if do_md_d:
+                                opt_md.zero_grad(set_to_none=True)
+                                with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
+                                    ro_m, fo_m, _, _ = mel_disc(mels, out["mel_pred"].detach(), mel_mask=mel_mask_b, n_mels_valid=n_mels_valid_disc)
+                                    loss_md = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro_m, fo_m))
+                                loss_md_t = loss_md.detach()
+                                scaler_md.scale(loss_md).backward()
+                                scaler_md.unscale_(opt_md)
+                                torch.nn.utils.clip_grad_norm_(mel_disc.parameters(), 1.0)
+                                scaler_md.step(opt_md)
+                                scaler_md.update()
+                                sched_md.step()
+
+                            # 2) 生成器对抗锐化 + 特征匹配步（Lazy G：默认每 md_g_every=2 步执行一次并按步距缩放权重，保持期望梯度一致且减半 G 侧 2D Conv 开销）
+                            if do_md_g:
+                                for _p in mel_disc.parameters():
+                                    _p.requires_grad_(False)
+                                try:
+                                    with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
+                                        _, fo_g, rf_g, ff_g = mel_disc(mels, out["mel_pred"], mel_mask=mel_mask_b, no_grad_real=True, n_mels_valid=n_mels_valid_disc)
+                                        loss_m_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo_g)
+                                        loss_m_fm = sum(
+                                            F.l1_loss(ff.float(), rf.float())
+                                            for rf_l, ff_l in zip(rf_g, ff_g)
+                                            for rf, ff in zip(rf_l[:-1], ff_l[:-1])
+                                        )
+                                    loss = loss + (gan_scale * float(md_g_every)) * (CFG["mel_gan_adv_weight"] * loss_m_adv + CFG["mel_gan_fm_weight"] * loss_m_fm)
+                                finally:
+                                    for _p in mel_disc.parameters():
+                                        _p.requires_grad_(True)
                         finally:
-                            for _p in mel_disc.parameters():
-                                _p.requires_grad_(True)
-                    finally:
-                        torch.backends.cudnn.benchmark = _cudnn_bench_prev
+                            torch.backends.cudnn.benchmark = _cudnn_bench_prev
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -5997,10 +6173,12 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     # 若存在未完结断点，先读取一次并在未显式指定 --vocoder-batch-size 时锁定断点原 voc_bs，防止显存波动改变总步数与 LR/GTA 日程
     _voc_resume_ckpt = None
     _voc_resume_bs = 0
+    _voc_resume_s1_bs = 0
     if latest_storage.exists():
         print(f"[Mid-Run Resume] 检测到未完结声码器断点，正在恢复: {latest_storage}")
         _voc_resume_ckpt = torch.load(latest_storage, map_location=DEVICE, weights_only=False)
         _voc_resume_bs = int(_voc_resume_ckpt.get("voc_bs", 0) or 0)
+        _voc_resume_s1_bs = int(_voc_resume_ckpt.get("voc_s1_bs", 0) or 0) or _voc_resume_bs
 
     # 声码器 batch：--vocoder-batch-size 覆写 > 断点锁定 voc_bs > 按显存自动（计入多模型模式下已驻留显存）
     _voc_bs_override = int(CFG.get("vocoder_batch_size", 0) or 0)
@@ -6014,9 +6192,16 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     # 样本预算恒定：步数与 batch 成反比（基准为 bs=8 时 profile 设定的 Stage1/Stage2 步数）。
     # 大 batch 不放大训练样本量与墙钟时间，并与 bs=8 训出的历史结果（a10 / a11 首轮）保持同一样本口径；
     # 学习率日程与 GTA 切入点均由缩放后的步数推导。
-    _voc_step_scale = 8.0 / float(voc_bs)
-    s1_steps = max(1, round(CFG["vocoder_stage1_steps"] * _voc_step_scale))
-    s2_steps = max(1, round(CFG["vocoder_stage2_steps"] * _voc_step_scale))
+    _voc_s1_override = int(CFG.get("vocoder_s1_batch_size", 0) or 0)
+    if _voc_s1_override > 0:
+        voc_s1_bs = _voc_s1_override
+    elif _voc_resume_s1_bs > 0:
+        voc_s1_bs = _voc_resume_s1_bs
+    else:
+        voc_s1_bs = max(voc_bs, 32) if (torch.cuda.is_available() and GPU_MEM_GB >= 6.0) else voc_bs
+    voc_s1_bs = min(voc_s1_bs, max(voc_bs, len(DATASET_META["train"])))
+    s1_steps = max(1, round(CFG["vocoder_stage1_steps"] * (8.0 / float(voc_s1_bs))))
+    s2_steps = max(1, round(CFG["vocoder_stage2_steps"] * (8.0 / float(voc_bs))))
     total_steps = s1_steps + s2_steps
 
     # 按 Stage 1 步数等比缩放 warmup（约占 Stage 1 的 6.25%，bs=8 时仍为 500 步，大 bs 下不挤压 Stage 1）
@@ -6087,10 +6272,17 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
 
     voc_seg_frames = 64  # 16,384 采样点 (~0.68s)，与官方 Vocos 24kHz 一致，兼顾低频覆盖与 T4/4090 训练吞吐
     drop_l = len(DATASET_META["train"]) >= voc_bs
+    drop_l_s1 = len(DATASET_META["train"]) >= voc_s1_bs
     _voc_nw = CFG["num_workers"]
     _use_voc_ram = bool(CFG.get("ram_cache", True)) and (len(DATASET_META["train"]) <= 15000) and (os.name != "nt" or _voc_nw == 0)
     _voc_shared_cache = preload_vocoder_ram_cache(DATASET_META["train"]) if _use_voc_ram else None
     voc_loader_s1 = DataLoader(
+        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=None, gta_prob=0.0, shared_cache=_voc_shared_cache),
+        batch_size=voc_s1_bs, shuffle=True, num_workers=_voc_nw,
+        pin_memory=torch.cuda.is_available(), drop_last=drop_l_s1,
+        persistent_workers=(_voc_nw > 0), **({"prefetch_factor": 4} if _voc_nw > 0 else {}),
+    )
+    voc_loader_s2_nogta = voc_loader_s1 if voc_s1_bs == voc_bs else DataLoader(
         VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=None, gta_prob=0.0, shared_cache=_voc_shared_cache),
         batch_size=voc_bs, shuffle=True, num_workers=_voc_nw,
         pin_memory=torch.cuda.is_available(), drop_last=drop_l,
@@ -6104,7 +6296,7 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     )
     mel_gpu = VocosCompatibleMel(CFG["sample_rate"], CFG["n_fft"], CFG["hop_length"], CFG["n_mels"]).to(DEVICE)
     amp_tag = ("bf16" if voc_amp_dtype == torch.bfloat16 else "fp16+GradScaler") if voc_amp_enabled else "fp32"
-    print(f"[Vocoder Config] bs={voc_bs} | seg_frames={voc_seg_frames} ({voc_seg_frames * CFG['hop_length']} samples) | amp={amp_tag} | Stage1={s1_steps}, Stage2={s2_steps} (GTA@{gta_start_step}, p={gta_prob:.2f}) | disc_every={voc_disc_every} | ema={voc_ema_decay}", flush=True)
+    print(f"[Vocoder Config] s1_bs={voc_s1_bs}, bs={voc_bs} | seg_frames={voc_seg_frames} ({voc_seg_frames * CFG['hop_length']} samples) | amp={amp_tag} | Stage1={s1_steps}, Stage2={s2_steps} (GTA@{gta_start_step}, p={gta_prob:.2f}) | disc_every={voc_disc_every} | ema={voc_ema_decay}", flush=True)
 
     # 默认开启：声码器纯实数 ConvNeXt 主干 (blocks + norm_out) 走 torch.compile(default / Triton 算子融合)，避开 rfft/irfft 复数算子
     # 且不使用 CUDA Graph，避免与 Stage 2 判别器 CUDA Graph 静态输出池冲突；不改动 voc.state_dict() 键名，失败自动回退 eager。
@@ -6166,7 +6358,7 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         nonlocal last_backup_t
         payload = {
             "step": cur_step, "arch_tag": ARCH_TAG,
-            "voc_bs": voc_bs, "s1_steps": s1_steps, "s2_steps": s2_steps,
+            "voc_bs": voc_bs, "voc_s1_bs": voc_s1_bs, "s1_steps": s1_steps, "s2_steps": s2_steps,
             "voc": voc.state_dict(), "disc": disc.state_dict(),
             "voc_ema": ({k: v.cpu() for k, v in voc_ema.items()} if voc_ema is not None else None),
             "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(),
@@ -6201,12 +6393,14 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     try:
         while step < total_steps:
             use_gta_now = (gta_dir is not None) and (step >= gta_start_step)
-            cur_loader = voc_loader_s2 if use_gta_now else voc_loader_s1
+            cur_loader = voc_loader_s1 if step < s1_steps else (voc_loader_s2 if use_gta_now else voc_loader_s2_nogta)
             for mel_seg, f0_seg, uv_seg, wav_gt in cur_loader:
                 if step >= total_steps:
                     break
-                # 跨越 gta_start_step 边界时立即跳出切换到带 GTA 混合的 voc_loader_s2
-                if (cur_loader is voc_loader_s1) and (gta_dir is not None) and (step >= gta_start_step):
+                # 跨越 Stage 1 -> Stage 2 或非 GTA -> GTA 边界时立即跳出切换对应 batch/数据集 loader
+                if (cur_loader is voc_loader_s1) and (step >= s1_steps) and (voc_s1_bs != voc_bs):
+                    break
+                if (cur_loader is not voc_loader_s2) and (gta_dir is not None) and (step >= gta_start_step):
                     break
 
                 mel_seg = mel_seg.to(DEVICE, non_blocking=True)

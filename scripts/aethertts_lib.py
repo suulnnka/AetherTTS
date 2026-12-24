@@ -953,10 +953,12 @@ class BilingualPhonemeFrontend:
     def _en_word_to_phonemes_and_bounds(self, word: str, first_bound: int = 4):
         phs = []
         en_g2p = _get_en_g2p()
+        parts = [p for p in re.split(r"-+", word) if p.strip("'")] or [word]
         if en_g2p is not None:
-            for p in en_g2p(word):
-                if f"en_{p}" in self.tok2id:
-                    phs.append(f"en_{p}")
+            for part in parts:
+                for p in en_g2p(part):
+                    if f"en_{p}" in self.tok2id:
+                        phs.append(f"en_{p}")
         if not phs:
             # 极简字母级回退（无 g2p_en 环境保底不崩）
             fallback_map = {"a": "AE1", "e": "EH1", "i": "IH1", "o": "AA1", "u": "AH1"}
@@ -966,6 +968,52 @@ class BilingualPhonemeFrontend:
                     phs.append(f"en_{ap}")
         bounds = [(first_bound if i == 0 else 0) for i in range(len(phs))]
         return phs, bounds
+
+    def _en_clause_to_phonemes_and_bounds(self, words: list, first_bounds: list):
+        """按英文子句一次性调用 g2p_en 以保留整句 POS 词性消歧，并在送入前拆开连字符复合词
+        （避免 g2p_en 剥离连字符后误拼如 sixty-three -> SIXTRITHE、follow-up -> FOLLOWSP）。
+        若词组切分数量与输入不一致，则仅对该子句安全回退逐词路径，确保 boundary_ids 永不错位。"""
+        en_g2p = _get_en_g2p()
+        if en_g2p is not None and words:
+            expanded = []
+            part_meta = []  # (orig_word_idx, is_word_start)
+            for wi, w in enumerate(words):
+                parts = [p for p in re.split(r"-+", w) if p.strip("'")]
+                if not parts:
+                    parts = [w]
+                for pi, part in enumerate(parts):
+                    expanded.append(part)
+                    part_meta.append((wi, pi == 0))
+            groups = []
+            cur = []
+            for p in en_g2p(" ".join(expanded)):
+                if p == " ":
+                    if cur:
+                        groups.append(cur)
+                        cur = []
+                elif f"en_{p}" in self.tok2id:
+                    cur.append(f"en_{p}")
+            if cur:
+                groups.append(cur)
+            if len(groups) == len(expanded):
+                phs, bds = [], []
+                word_has_ph = [False] * len(words)
+                for grp, (wi, _is_start) in zip(groups, part_meta):
+                    for tok in grp:
+                        phs.append(tok)
+                        if not word_has_ph[wi]:
+                            bds.append(first_bounds[wi])
+                            word_has_ph[wi] = True
+                        else:
+                            bds.append(0)
+                if all(word_has_ph):
+                    return phs, bds
+        phs, bds = [], []
+        for w, fb in zip(words, first_bounds):
+            w_phs, w_bds = self._en_word_to_phonemes_and_bounds(w, first_bound=fb)
+            phs.extend(w_phs)
+            bds.extend(w_bds)
+        return phs, bds
 
     def parse_bznsyp_prosody(self, text_with_prosody: str, line_py: str):
         """逐字符儿化感知解析标贝标注：100% 保留句中逗号/分号停顿，并把 #1/#2/#3 韵律边界按等级无损映射为 boundary_ids
@@ -1054,12 +1102,27 @@ class BilingualPhonemeFrontend:
             pattern = re.compile(rf"([\u4e00-\u9fff]+|[A-Za-z][A-Za-z'\-]*|[{re.escape(_BZ_MARK_CHARS)}]|[,\.\?!;:])")
             pending_b = 4  # 句首视为语调短语首
             en_clause_words = 0
+            en_buf_words, en_buf_bounds = [], []
+
+            def _flush_en():
+                if not en_buf_words:
+                    return
+                phs, bds = self._en_clause_to_phonemes_and_bounds(en_buf_words, en_buf_bounds)
+                for ph, bd in zip(phs, bds):
+                    tokens.append(ph if ph in self.tok2id else "<unk>")
+                    langs.append(2)
+                    bounds.append(bd)
+                en_buf_words.clear()
+                en_buf_bounds.clear()
+
             for m in pattern.finditer(norm):
                 seg = m.group(0)
                 if seg in _BZ_MARK_CHARS:
+                    _flush_en()
                     if seg != _BZ_MARK["#4"]:
                         pending_b = max(pending_b, 2 + _BZ_MARK_CHARS.index(seg))
                 elif re.match(r"^[\u4e00-\u9fff]+$", seg):
+                    _flush_en()
                     phs, bds = self._zh_span_to_phonemes_and_bounds(seg, first_bound=pending_b)
                     for ph, bd in zip(phs, bds):
                         tokens.append(ph if ph in self.tok2id else "<unk>")
@@ -1071,18 +1134,17 @@ class BilingualPhonemeFrontend:
                     core = seg.strip("'-").lower()
                     promoted = (pending_b == 2 and en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
                     first_b = 3 if promoted else pending_b
-                    phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=first_b)
-                    for ph, bd in zip(phs, bds):
-                        tokens.append(ph if ph in self.tok2id else "<unk>")
-                        langs.append(2)
-                        bounds.append(bd)
+                    en_buf_words.append(seg)
+                    en_buf_bounds.append(first_b)
                     en_clause_words = 1 if promoted else (en_clause_words + 1)
                     pending_b = 2
                 else:
+                    _flush_en()
                     if seg in self.tok2id:
                         tokens.append(seg); langs.append(0); bounds.append(0)
                     pending_b = 4  # 标点之后视为语调短语首
                     en_clause_words = 0
+            _flush_en()
 
         tokens.append("<eos>")
         langs.append(0)
@@ -1993,12 +2055,61 @@ def viterbi_monotonic_alignment_ref(attn_logprob: torch.Tensor, text_lens: torch
     return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
 
+_VITERBI_NUMBA_KERNEL = None
+try:
+    from numba import njit as _nb_njit, prange as _nb_prange
+
+    def _viterbi_numba_impl(lp, txt_np, mel_np):
+        B, F_max, T_max = lp.shape
+        attn_hard = np.zeros((B, F_max, T_max), dtype=np.float32)
+        durations = np.zeros((B, T_max), dtype=np.int64)
+        for b in _nb_prange(B):
+            Fm = mel_np[b]
+            Tm = txt_np[b]
+            if Fm <= 0 or Tm <= 0:
+                continue
+            if Fm > F_max:
+                Fm = F_max
+            if Tm > T_max:
+                Tm = T_max
+            dp = np.full((F_max, T_max), np.float32(-1e9), dtype=np.float32)
+            dp[0, 0] = lp[b, 0, 0]
+            for f in range(1, F_max):
+                dp[f, 0] = dp[f - 1, 0] + lp[b, f, 0]
+                t_hi = f + 1 if f + 1 < T_max else T_max
+                for t in range(1, t_hi):
+                    a = dp[f - 1, t]
+                    c = dp[f - 1, t - 1]
+                    dp[f, t] = (a if a >= c else c) + lp[b, f, t]
+            tb = Tm - 1
+            for f in range(Fm - 1, -1, -1):
+                durations[b, tb] += 1
+                attn_hard[b, f, tb] = 1.0
+                if f > 0 and tb > 0:
+                    if (dp[f - 1, tb - 1] > dp[f - 1, tb]) or (f <= tb):
+                        tb -= 1
+        return attn_hard, durations
+
+    try:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True, cache=True)(_viterbi_numba_impl)
+    except Exception:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True)(_viterbi_numba_impl)
+except Exception:
+    _VITERBI_NUMBA_KERNEL = None
+
+
 @torch.no_grad()
 def viterbi_monotonic_alignment(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_lens: torch.Tensor):
     B, F_max, T_max = attn_logprob.shape
     lp = attn_logprob.detach().cpu().float().numpy()
     mel_np = mel_lens.detach().cpu().numpy().astype(np.int64)
     txt_np = text_lens.detach().cpu().numpy().astype(np.int64)
+
+    if _VITERBI_NUMBA_KERNEL is not None and F_max > 0 and T_max > 0 and B > 0:
+        attn_hard, durations = _VITERBI_NUMBA_KERNEL(
+            np.ascontiguousarray(lp), np.ascontiguousarray(txt_np), np.ascontiguousarray(mel_np)
+        )
+        return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
     dp = np.full((B, F_max, T_max), -1e9, dtype=np.float32)
     if F_max > 0:
@@ -2216,10 +2327,11 @@ def mel_structure_loss(mel_pred: torch.Tensor, mel_gt: torch.Tensor, mel_mask: t
 class _MelPatchSubDisc(nn.Module):
     """单尺度 2D 频谱块判别器（仅声学训练期使用，推理/ONNX 完全剥离、零参数零延迟开销）。"""
 
-    def __init__(self, kernels, strides):
+    def __init__(self, kernels, strides, channels=(16, 32, 64, 64)):
         super().__init__()
         wn = getattr(nn.utils.parametrizations, "weight_norm", None) or nn.utils.weight_norm
-        chs = [1, 32, 64, 128, 128]
+        chs = [1] + [int(c) for c in channels]
+        assert len(chs) == len(kernels) + 1, f"channels length mismatch: {channels} vs kernels {len(kernels)}" 
         layers = []
         for idx, (k, s) in enumerate(zip(kernels, strides)):
             pad = (k[0] // 2, k[1] // 2)
@@ -2248,18 +2360,21 @@ class MelPatchDiscriminator(nn.Module):
     - 分支 2（多帧协同发音判别器）：大感受野 2D 卷积捕捉跨帧起振瞬态与音节动态起伏。
     配合 Feature Matching 在硬对齐锁定后介入，从根源打破纯 L1 回归导致的 Mel 过平滑与发闷感。"""
 
-    def __init__(self, pad_multiple: int = 64):
+    def __init__(self, pad_multiple: int = 64, channels=(16, 32, 64, 64)):
         super().__init__()
         # 输入时间轴补零到的帧数倍数：形状从"每批一个"收敛到每 N 帧一桶，cudnn 选算法 / 建执行计划只按桶付一次（0 关闭）
         self.pad_multiple = max(0, int(pad_multiple))
+        self.channels = tuple(int(c) for c in channels)
         self.discs = nn.ModuleList([
             _MelPatchSubDisc(
                 kernels=[(5, 3), (5, 3), (3, 3), (3, 3)],
                 strides=[(2, 1), (2, 1), (2, 2), (1, 1)],
+                channels=self.channels,
             ),
             _MelPatchSubDisc(
                 kernels=[(7, 5), (5, 5), (3, 3), (3, 3)],
                 strides=[(2, 2), (2, 2), (2, 1), (1, 1)],
+                channels=self.channels,
             ),
         ])
 

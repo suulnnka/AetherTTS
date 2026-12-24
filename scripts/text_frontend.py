@@ -531,10 +531,12 @@ class BilingualPhonemeFrontend:
     def _en_word_to_phonemes_and_bounds(self, word: str, first_bound: int = 4):
         phs = []
         en_g2p = _get_en_g2p()
+        parts = [p for p in re.split(r"-+", word) if p.strip("'")] or [word]
         if en_g2p is not None:
-            for p in en_g2p(word):
-                if f"en_{p}" in self.tok2id:
-                    phs.append(f"en_{p}")
+            for part in parts:
+                for p in en_g2p(part):
+                    if f"en_{p}" in self.tok2id:
+                        phs.append(f"en_{p}")
         if not phs:
             fallback_map = {"a": "AE1", "e": "EH1", "i": "IH1", "o": "AA1", "u": "AH1"}
             for ch in word.lower():
@@ -543,6 +545,52 @@ class BilingualPhonemeFrontend:
                     phs.append(f"en_{ap}")
         bounds = [(first_bound if i == 0 else 0) for i in range(len(phs))]
         return phs, bounds
+
+    def _en_clause_to_phonemes_and_bounds(self, words: list, first_bounds: list):
+        """按英文子句一次性调用 g2p_en 以保留整句 POS 词性消歧，并在送入前拆开连字符复合词
+        （避免 g2p_en 剥离连字符后误拼如 sixty-three -> SIXTRITHE、follow-up -> FOLLOWSP）。
+        若词组切分数量与输入不一致，则仅对该子句安全回退逐词路径，确保 boundary_ids 永不错位。"""
+        en_g2p = _get_en_g2p()
+        if en_g2p is not None and words:
+            expanded = []
+            part_meta = []
+            for wi, w in enumerate(words):
+                parts = [p for p in re.split(r"-+", w) if p.strip("'")]
+                if not parts:
+                    parts = [w]
+                for pi, part in enumerate(parts):
+                    expanded.append(part)
+                    part_meta.append((wi, pi == 0))
+            groups = []
+            cur = []
+            for p in en_g2p(" ".join(expanded)):
+                if p == " ":
+                    if cur:
+                        groups.append(cur)
+                        cur = []
+                elif f"en_{p}" in self.tok2id:
+                    cur.append(f"en_{p}")
+            if cur:
+                groups.append(cur)
+            if len(groups) == len(expanded):
+                phs, bds = [], []
+                word_has_ph = [False] * len(words)
+                for grp, (wi, _is_start) in zip(groups, part_meta):
+                    for tok in grp:
+                        phs.append(tok)
+                        if not word_has_ph[wi]:
+                            bds.append(first_bounds[wi])
+                            word_has_ph[wi] = True
+                        else:
+                            bds.append(0)
+                if all(word_has_ph):
+                    return phs, bds
+        phs, bds = [], []
+        for w, fb in zip(words, first_bounds):
+            w_phs, w_bds = self._en_word_to_phonemes_and_bounds(w, first_bound=fb)
+            phs.extend(w_phs)
+            bds.extend(w_bds)
+        return phs, bds
 
     def text_to_ids(self, text: str):
         """将中英/混读文本转换为等长 (phoneme_ids, lang_ids, boundary_ids) 三元组。"""
@@ -557,12 +605,27 @@ class BilingualPhonemeFrontend:
         pattern = re.compile(rf"([\u4e00-\u9fff]+|[A-Za-z][A-Za-z'\-]*|[{re.escape(_BZ_MARK_CHARS)}]|[,\.\?!;:])")
         pending_b = 4
         en_clause_words = 0
+        en_buf_words, en_buf_bounds = [], []
+
+        def _flush_en():
+            if not en_buf_words:
+                return
+            phs, bds = self._en_clause_to_phonemes_and_bounds(en_buf_words, en_buf_bounds)
+            for ph, bd in zip(phs, bds):
+                tokens.append(ph if ph in self.tok2id else "<unk>")
+                langs.append(2)
+                bounds.append(bd)
+            en_buf_words.clear()
+            en_buf_bounds.clear()
+
         for m in pattern.finditer(norm):
             seg = m.group(0)
             if seg in _BZ_MARK_CHARS:
+                _flush_en()
                 if seg != _BZ_MARK["#4"]:
                     pending_b = max(pending_b, 2 + _BZ_MARK_CHARS.index(seg))
             elif re.match(r"^[\u4e00-\u9fff]+$", seg):
+                _flush_en()
                 phs, bds = self._zh_span_to_phonemes_and_bounds(seg, first_bound=pending_b)
                 for ph, bd in zip(phs, bds):
                     tokens.append(ph if ph in self.tok2id else "<unk>")
@@ -574,20 +637,19 @@ class BilingualPhonemeFrontend:
                 core = seg.strip("'-").lower()
                 promoted = (pending_b == 2 and en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
                 first_b = 3 if promoted else pending_b
-                phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=first_b)
-                for ph, bd in zip(phs, bds):
-                    tokens.append(ph if ph in self.tok2id else "<unk>")
-                    langs.append(2)
-                    bounds.append(bd)
+                en_buf_words.append(seg)
+                en_buf_bounds.append(first_b)
                 en_clause_words = 1 if promoted else (en_clause_words + 1)
                 pending_b = 2
             else:
+                _flush_en()
                 if seg in self.tok2id:
                     tokens.append(seg)
                     langs.append(0)
                     bounds.append(0)
                 pending_b = 4
                 en_clause_words = 0
+        _flush_en()
 
         tokens.append("<eos>")
         langs.append(0)
