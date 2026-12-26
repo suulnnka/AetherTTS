@@ -22,7 +22,7 @@ LIB_PATH = REPO_ROOT / "scripts" / "aethertts_lib.py"
 
 LIB_HEADER = '''#!/usr/bin/env python3
 """
-AetherTTS Phase 1 (a10) — 纯模型与前端基础设施定义库（import 零副作用）。
+AetherTTS Phase 1 (a11) — 纯模型与前端基础设施定义库（import 零副作用）。
 
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 的 Cell 3 与 Cell 5 确定性生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
@@ -70,13 +70,21 @@ CFG = {
     "stream_text_chunk": int(os.environ.get("AETHER_CHUNK_SIZE", "4")),
     "text_lookahead": _LA_DEFAULT,
     "text_first_lookahead": _LA_FIRST_DEFAULT,
+    "chunk_num_sinks": int(os.environ.get("AETHER_NUM_SINKS", "2")),
+    "chunk_use_xsa": os.environ.get("AETHER_USE_XSA", "1") != "0",
     "effective_fmax": float(os.environ.get("AETHER_EFFECTIVE_FMAX", "10500.0" if _IS_EN_DEFAULT else "12000.0")),
     "stream_mel_first_chunk": max(6, _VOC_LA_DEFAULT + 3),
     "stream_mel_chunk": 16,
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),
     "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),
+    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "3.0")),
     "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),
     "vocoder_chirp": True,
+    "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),
+    "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "free_a11"),
+    "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),
+    "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.25")),
+    "vocoder_gta_start_ratio": float(os.environ.get("AETHER_GTA_START_RATIO", "0.75")),
     "frame_lookahead": int(os.environ.get("AETHER_FRAME_LOOKAHEAD", "2")),
     "vocoder_lookahead": _VOC_LA_DEFAULT,
     "profile": os.environ.get("AETHER_PROFILE", "standard_phase1"),
@@ -86,24 +94,26 @@ CFG = {
 
 HEADER = '''#!/usr/bin/env python3
 """
-AetherTTS Phase 1 (a10) — 独立 Python 运行器（无需 Notebook / 无 exec-cell）。
+AetherTTS Phase 1 (a11.1) — 独立 Python 运行器（无需 Notebook / 无 exec-cell）。
 
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 确定性 1:1 生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
 
 默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=12, L0=6, W=72 +
-局部窗口相对 RoPE + 对称解耦防右漂单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
+局部窗口相对 RoPE + 2 NoPE Attention Sinks + Exclusive Self-Attention (XSA) + delta_std 韵律动态损失 +
+对称解耦防右漂单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 +
+音高无关闭式全奈奎斯特啁啾谐波源 & 全容量自由复频去直流头 CausalVocosLite + GT-F0 对齐 GTA 末段微调），
 同时保留 E0/E1/E2/E4 代码供归档对照（可通过 --models 显式指定）。
 
 用法：
     python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --root ./aethertts_exp
     python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --root ./aethertts_exp
-    python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + 长流式局部 RoPE + 48阶啁啾COLA + MelPatchDisc/相位正则 + autocast 精度门禁
+    python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + Sinks/XSA长流式 + 闭式谐波COLA + DC/Nyquist门禁 + autocast 门禁
     python scripts/aethertts_phase1.py --profile-steps 20  # 打印单步训练耗时分解后退出
 """
 import argparse
 
-_AP = argparse.ArgumentParser(description="AetherTTS Phase 1 (a10) standalone runner (synced from notebook).")
+_AP = argparse.ArgumentParser(description="AetherTTS Phase 1 (a11.1) standalone runner (synced from notebook).")
 _AP.add_argument("--root", default="./aethertts_exp", help="Local directory for datasets, checkpoints, samples, reports.")
 _AP.add_argument("--profile", default="standard_phase1", choices=["quick_smoke", "standard_phase1", "full_quality"])
 _AP.add_argument("--dataset", default="bznsyp", choices=["bznsyp", "ljspeech", "custom_bilingual"])
@@ -113,19 +123,43 @@ _AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, 
 _AP.add_argument("--first-lookahead", type=int, default=None, help="Chunk 0 渐进首块右前瞻音素数 L0（英文 L>=10 时默认 6，首字等待砍半；其余默认等于 L）.")
 _AP.add_argument("--swa-window", type=int, default=None, help="文本主干左历史 KV 窗口 W（中文 bznsyp 默认 48，英文 ljspeech 默认 72）.")
 _AP.add_argument("--chunk-size", type=int, default=None, help="分块提交音素数 C（默认 4）.")
+_AP.add_argument("--num-sinks", type=int, default=None, help="a11 ChunkLookaheadLayer NoPE Attention Sinks 数量（默认 2；0 关闭）.")
+_AP.add_argument("--no-xsa", action="store_true", help="关闭 a11 Exclusive Self-Attention (XSA) 正交投影.")
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
-_AP.add_argument("--vocoder-harmonics", type=int, default=None, help="CausalHarmonicSource 谐波阶数（a10 默认 48，覆盖至 10.8 kHz）.")
+_AP.add_argument("--vocoder-ffn-mult", type=float, default=None, help="CausalVocosLite ConvNeXt FFN 扩展比（a11.1 默认 3.0；可选 2.5 进一步压缩体积）.")
+_AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy chebyshev 模式使用的谐波阶数（a11 closed_form 自动覆盖至 0.45*sr）.")
+_AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11.1 默认 closed_form）.")
+_AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9", "physics_a11"], help="StreamingISTFTHead 模式（a11.1 默认 free_a11）.")
+_AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
+_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%%，默认上限 16 以保证 GAN 更新步数）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
+_AP.add_argument("--vocoder-s1-batch-size", type=int, default=None, help="可选覆写声码器 Stage 1（纯重建无判别器）batch_size（默认 0 自动：显存 >=6GB 时取 32，否则跟随 voc_bs）。步数按 8/s1_bs 等比缩放，零 GAN 更新损失、吞吐最高约 3.5x.")
+_AP.add_argument("--vocoder-compile-disc", action="store_true", help="（兼容保留，现已默认开启）声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，编译/调用失败自动回退 eager.")
+_AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
+_AP.add_argument("--melgan-disc-ch", default=None, help="MelGAN 判别器 4 层卷积通道数（逗号分隔，默认 16,32,64,64；旧版为 32,64,128,128）。推理零开销，缩小宽度可把判别器耗时砍半.")
+_AP.add_argument("--melgan-g-every", type=int, default=None, help="MelGAN 生成器侧对抗+FM 损失每隔多少步执行一次（默认 0 跟随 --disc-update-every / AETHER_DISC_UPDATE_EVERY，通常为 2；设为 1 恢复每步执行）。按步距等比缩放损失权重以保持期望梯度一致.")
+_AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
-_AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10 默认 0.05；0 关闭）.")
-_AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10 默认 0.50）.")
-_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64）.")
-_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末 25%% 混入 GT-F0 对齐 GTA 预测 Mel 的概率（默认 0.25；0 表示关闭）.")
+_AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
+_AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
+_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64；不指定时按显存推算，预计峰值含 MelGAN 阶段不超过显存 90%%，上限 256；bs 只取 2 的幂或 3x2 的幂）；训练步数按 steps_ref_batch/bs 等比缩放（full_quality 基准 bs=64），样本总量不变.")
+_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末段混入 GT-F0 对齐 GTA 预测 Mel 的概率（a11.1 默认 0.25；0 表示关闭）.")
+_AP.add_argument("--gta-start-ratio", type=float, default=None, help="声码器 Stage 2 开始混入 GTA 的进度比例（a11.1 默认 0.75，即末 25%% 低 LR 精调）.")
+_AP.add_argument("--init-from", default="", help="声学模型热启/微调权重路径（无 latest.pt 时生效，strict=False 载入，适合迭代微调避免从头训练）.")
+_AP.add_argument("--vocoder-init-from", default="", help="声码器热启/微调权重路径（无 latest.pt 时生效，默认自动跳过 Stage 1 并使用低 LR 5e-5 微调）.")
+_AP.add_argument("--skip-align-warmup", action="store_true", help="配合 --init-from 跳过前 30%% 软对齐热身，直接进入硬对齐加速微调收敛.")
+_AP.add_argument("--acoustic-steps", type=int, default=None, help="覆写声学基准训练步数（对应 steps_ref_batch，例如 28000 或热启微调 12000）.")
+_AP.add_argument("--vocoder-stage1-steps", type=int, default=None, help="覆写声码器 Stage 1 基准步数（对应 bs=8；0 表示跳过 Stage 1）.")
+_AP.add_argument("--vocoder-stage2-steps", type=int, default=None, help="覆写声码器 Stage 2 基准步数（对应 bs=8；热启微调可设为 6000-10000）.")
+_AP.add_argument("--acoustic-lr", type=float, default=None, help="覆写声学学习率（默认 4e-4；热启微调建议 1e-4-2e-4）.")
+_AP.add_argument("--vocoder-lr", type=float, default=None, help="覆写声码器学习率（默认 2e-4；--vocoder-init-from 未指定时自动降为 5e-5）.")
+_AP.add_argument("--no-dynamic-batch", action="store_true", help="关闭声学动态帧数预算组批（回退为固定 batch_size，续训旧固定 batch 断点时自动关闭）.")
+_AP.add_argument("--no-acoustic-compile", action="store_true", help="关闭声学 frame_decoder 的 torch.compile(dynamic=True) 加速.")
 _AP.add_argument("--backup-steps", type=int, default=1000)
 _AP.add_argument("--backup-minutes", type=float, default=8.0)
 _AP.add_argument("--skip-pip", action="store_true")
-_AP.add_argument("--selftest", action="store_true", help="Run frontend/v5-uv/aligner/long-streaming/vocoder/mel-disc gates, then exit.")
+_AP.add_argument("--selftest", action="store_true", help="Run frontend/v5-uv/aligner/sinks-xsa/closed-form-vocoder/dc-nyquist/mel-disc gates, then exit.")
 _AP.add_argument("--profile-steps", type=int, default=0, help="If >0, time N training steps component-wise, print breakdown, then exit.")
 _ARGS = _AP.parse_args()
 
@@ -148,14 +182,40 @@ if _ARGS.swa_window is not None:
     _os.environ["AETHER_SWA_WINDOW"] = str(_ARGS.swa_window)
 if _ARGS.chunk_size is not None:
     _os.environ["AETHER_CHUNK_SIZE"] = str(_ARGS.chunk_size)
+if _ARGS.num_sinks is not None:
+    _os.environ["AETHER_NUM_SINKS"] = str(_ARGS.num_sinks)
+if _ARGS.no_xsa:
+    _os.environ["AETHER_USE_XSA"] = "0"
 if _ARGS.frame_lookahead is not None:
     _os.environ["AETHER_FRAME_LOOKAHEAD"] = str(_ARGS.frame_lookahead)
 if _ARGS.vocoder_lookahead is not None:
     _os.environ["AETHER_VOCODER_LOOKAHEAD"] = str(_ARGS.vocoder_lookahead)
 if _ARGS.vocoder_dim is not None:
     _os.environ["AETHER_VOCODER_DIM"] = str(_ARGS.vocoder_dim)
+if _ARGS.vocoder_ffn_mult is not None:
+    _os.environ["AETHER_VOCODER_FFN_MULT"] = str(_ARGS.vocoder_ffn_mult)
 if _ARGS.vocoder_harmonics is not None:
     _os.environ["AETHER_VOCODER_HARMONICS"] = str(_ARGS.vocoder_harmonics)
+if _ARGS.vocoder_osc is not None:
+    _os.environ["AETHER_VOCODER_OSC"] = str(_ARGS.vocoder_osc)
+if _ARGS.vocoder_head is not None:
+    _os.environ["AETHER_VOCODER_HEAD"] = str(_ARGS.vocoder_head)
+if _ARGS.vocoder_rms_weight is not None:
+    _os.environ["AETHER_VOCODER_RMS_W"] = str(_ARGS.vocoder_rms_weight)
+if _ARGS.vocoder_batch_size is not None:
+    _os.environ["AETHER_VOCODER_BATCH"] = str(_ARGS.vocoder_batch_size)
+if _ARGS.vocoder_s1_batch_size is not None:
+    _os.environ["AETHER_VOCODER_S1_BS"] = str(_ARGS.vocoder_s1_batch_size)
+if _ARGS.vocoder_compile_disc:
+    _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
+if _ARGS.melgan_disc_pad is not None:
+    _os.environ["AETHER_MELGAN_DISC_PAD"] = str(_ARGS.melgan_disc_pad)
+if _ARGS.melgan_disc_ch is not None:
+    _os.environ["AETHER_MELGAN_DISC_CH"] = str(_ARGS.melgan_disc_ch)
+if _ARGS.melgan_g_every is not None:
+    _os.environ["AETHER_MELGAN_G_EVERY"] = str(_ARGS.melgan_g_every)
+if _ARGS.cudnn_benchmark:
+    _os.environ["AETHER_CUDNN_BENCHMARK"] = "1"
 if _ARGS.dropout is not None:
     _os.environ["AETHER_DROPOUT"] = str(_ARGS.dropout)
 if _ARGS.mel_gan_adv is not None:
@@ -166,6 +226,28 @@ if _ARGS.batch_size is not None:
     _os.environ["AETHER_BATCH_SIZE"] = str(_ARGS.batch_size)
 if _ARGS.gta_prob is not None:
     _os.environ["AETHER_GTA_PROB"] = str(_ARGS.gta_prob)
+if _ARGS.gta_start_ratio is not None:
+    _os.environ["AETHER_GTA_START_RATIO"] = str(_ARGS.gta_start_ratio)
+if _ARGS.init_from:
+    _os.environ["AETHER_INIT_FROM"] = str(_Path(_ARGS.init_from).expanduser().resolve())
+if _ARGS.vocoder_init_from:
+    _os.environ["AETHER_VOCODER_INIT_FROM"] = str(_Path(_ARGS.vocoder_init_from).expanduser().resolve())
+if _ARGS.skip_align_warmup:
+    _os.environ["AETHER_SKIP_ALIGN_WARMUP"] = "1"
+if _ARGS.acoustic_steps is not None:
+    _os.environ["AETHER_ACOUSTIC_STEPS"] = str(_ARGS.acoustic_steps)
+if _ARGS.vocoder_stage1_steps is not None:
+    _os.environ["AETHER_VOCODER_S1_STEPS"] = str(_ARGS.vocoder_stage1_steps)
+if _ARGS.vocoder_stage2_steps is not None:
+    _os.environ["AETHER_VOCODER_S2_STEPS"] = str(_ARGS.vocoder_stage2_steps)
+if _ARGS.acoustic_lr is not None:
+    _os.environ["AETHER_LR_ACOUSTIC"] = str(_ARGS.acoustic_lr)
+if _ARGS.vocoder_lr is not None:
+    _os.environ["AETHER_LR_VOCODER"] = str(_ARGS.vocoder_lr)
+if _ARGS.no_dynamic_batch:
+    _os.environ["AETHER_DYNAMIC_BATCH"] = "0"
+if _ARGS.no_acoustic_compile:
+    _os.environ["AETHER_ACOUSTIC_COMPILE"] = "0"
 if _ARGS.skip_pip:
     _os.environ["AETHER_SKIP_PIP"] = "1"
 SELFTEST = _ARGS.selftest
@@ -242,8 +324,10 @@ def _run_step_profile():
         frame_lookahead=CFG["frame_lookahead"],
         first_lookahead=(CFG.get("text_first_lookahead", la) if bb_type == "chunk_attn" else None),
         effective_fmax=CFG.get("effective_fmax"),
+        num_sinks=int(CFG.get("chunk_num_sinks", 2)),
+        use_xsa=bool(CFG.get("chunk_use_xsa", True)),
     ).to(DEVICE).train()
-    opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"])
+    opt = _make_adamw(model.parameters(), lr=CFG["lr_acoustic"])
     pids_all, lids_all, bids_all, tl_all, mels_all, f0_all, e_all, uv_all, ml_all = next(iter(train_loader))
     acc, n_warm = {}, 2
     for it in range(PROFILE_STEPS + n_warm):

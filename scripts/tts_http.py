@@ -41,8 +41,19 @@ SPEED_RANGE = (0.5, 2.0)
 DEFAULT_MAX_CHARS = 500
 
 
+def soft_limit_wav(wav: np.ndarray, knee: float = 0.92, ceil: float = 0.99) -> np.ndarray:
+    w = np.asarray(wav, dtype=np.float32)
+    a = np.abs(w)
+    over = a > knee
+    if np.any(over):
+        span = ceil - knee
+        w = w.copy()
+        w[over] = np.sign(w[over]) * (knee + span * np.tanh((a[over] - knee) / span))
+    return np.clip(w, -1.0, 1.0)
+
+
 def pcm16(wav: np.ndarray) -> bytes:
-    return (np.clip(wav, -1.0, 1.0) * 32767.0).round().astype("<i2").tobytes()
+    return (soft_limit_wav(wav) * 32767.0).round().astype("<i2").tobytes()
 
 
 def wav_bytes(pcm: bytes, sample_rate: int) -> bytes:

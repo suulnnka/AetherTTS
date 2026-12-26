@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
-AetherTTS Phase 1 (a10) — 独立 Python 运行器（无需 Notebook / 无 exec-cell）。
+AetherTTS Phase 1 (a11.1) — 独立 Python 运行器（无需 Notebook / 无 exec-cell）。
 
 由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
 确定性 1:1 生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
 
 默认聚焦唯一主力路线 ChunkLookaheadBackbone（中文默认 C=4, L=8, W=48；英文 ljspeech 默认 C=4, L=12, L0=6, W=72 +
-局部窗口相对 RoPE + 对称解耦防右漂单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 + 48 阶因果线性啁啾谐波源 CausalVocosLite + 相位/防入侵正则 + GT-F0 对齐 GTA 闭环），
+局部窗口相对 RoPE + 2 NoPE Attention Sinks + Exclusive Self-Attention (XSA) + delta_std 韵律动态损失 +
+对称解耦防右漂单调对齐 + v5 真清浊音特征 + 训练期 2D MelPatchDiscriminator 锐化 +
+音高无关闭式全奈奎斯特啁啾谐波源 & 全容量自由复频去直流头 CausalVocosLite + GT-F0 对齐 GTA 末段微调），
 同时保留 E0/E1/E2/E4 代码供归档对照（可通过 --models 显式指定）。
 
 用法：
     python scripts/aethertts_phase1.py --profile full_quality --dataset bznsyp --root ./aethertts_exp
     python scripts/aethertts_phase1.py --profile full_quality --dataset ljspeech --root ./aethertts_exp
-    python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + 长流式局部 RoPE + 48阶啁啾COLA + MelPatchDisc/相位正则 + autocast 精度门禁
+    python scripts/aethertts_phase1.py --selftest          # 验证前端/v5清浊音 + 防坍缩对齐 + Sinks/XSA长流式 + 闭式谐波COLA + DC/Nyquist门禁 + autocast 门禁
     python scripts/aethertts_phase1.py --profile-steps 20  # 打印单步训练耗时分解后退出
 """
 import argparse
 
-_AP = argparse.ArgumentParser(description="AetherTTS Phase 1 (a10) standalone runner (synced from notebook).")
+_AP = argparse.ArgumentParser(description="AetherTTS Phase 1 (a11.1) standalone runner (synced from notebook).")
 _AP.add_argument("--root", default="./aethertts_exp", help="Local directory for datasets, checkpoints, samples, reports.")
 _AP.add_argument("--profile", default="standard_phase1", choices=["quick_smoke", "standard_phase1", "full_quality"])
 _AP.add_argument("--dataset", default="bznsyp", choices=["bznsyp", "ljspeech", "custom_bilingual"])
@@ -27,19 +29,43 @@ _AP.add_argument("--lookahead", "--text-lookahead", dest="lookahead", type=int, 
 _AP.add_argument("--first-lookahead", type=int, default=None, help="Chunk 0 渐进首块右前瞻音素数 L0（英文 L>=10 时默认 6，首字等待砍半；其余默认等于 L）.")
 _AP.add_argument("--swa-window", type=int, default=None, help="文本主干左历史 KV 窗口 W（中文 bznsyp 默认 48，英文 ljspeech 默认 72）.")
 _AP.add_argument("--chunk-size", type=int, default=None, help="分块提交音素数 C（默认 4）.")
+_AP.add_argument("--num-sinks", type=int, default=None, help="a11 ChunkLookaheadLayer NoPE Attention Sinks 数量（默认 2；0 关闭）.")
+_AP.add_argument("--no-xsa", action="store_true", help="关闭 a11 Exclusive Self-Attention (XSA) 正交投影.")
 _AP.add_argument("--frame-lookahead", type=int, default=None, help="声学 frame_pre 共享帧级右前瞻帧数（默认 2 帧；0 表示关闭）.")
 _AP.add_argument("--vocoder-lookahead", type=int, default=None, help="CausalVocosLite 集中式右前瞻帧数（默认 4 帧，覆盖完整 1024 点 iSTFT 右半窗）.")
 _AP.add_argument("--vocoder-dim", type=int, default=None, help="CausalVocosLite 通道宽度（默认 320）.")
-_AP.add_argument("--vocoder-harmonics", type=int, default=None, help="CausalHarmonicSource 谐波阶数（a10 默认 48，覆盖至 10.8 kHz）.")
+_AP.add_argument("--vocoder-ffn-mult", type=float, default=None, help="CausalVocosLite ConvNeXt FFN 扩展比（a11.1 默认 3.0；可选 2.5 进一步压缩体积）.")
+_AP.add_argument("--vocoder-harmonics", type=int, default=None, help="仅 legacy chebyshev 模式使用的谐波阶数（a11 closed_form 自动覆盖至 0.45*sr）.")
+_AP.add_argument("--vocoder-osc", default=None, choices=["closed_form", "chebyshev"], help="CausalHarmonicSource 振荡模式（a11.1 默认 closed_form）.")
+_AP.add_argument("--vocoder-head", default=None, choices=["free_a11", "free_a9", "physics_a11"], help="StreamingISTFTHead 模式（a11.1 默认 free_a11）.")
+_AP.add_argument("--vocoder-rms-weight", type=float, default=None, help="a11.1 声码器 Stage 2 Log-RMS 响度锚定权重（默认 0.2）.")
+_AP.add_argument("--vocoder-batch-size", type=int, default=None, help="可选覆写声码器训练 batch_size（不指定时按显存推算：预计峰值不超过显存 90%%，默认上限 16 以保证 GAN 更新步数）；训练步数按 8/bs 等比缩放，样本总量与 bs=8 基准一致.")
+_AP.add_argument("--vocoder-s1-batch-size", type=int, default=None, help="可选覆写声码器 Stage 1（纯重建无判别器）batch_size（默认 0 自动：显存 >=6GB 时取 32，否则跟随 voc_bs）。步数按 8/s1_bs 等比缩放，零 GAN 更新损失、吞吐最高约 3.5x.")
+_AP.add_argument("--vocoder-compile-disc", action="store_true", help="（兼容保留，现已默认开启）声码器 Stage 2 判别器前向启用 torch.compile(reduce-overhead / CUDA Graph)，编译/调用失败自动回退 eager.")
+_AP.add_argument("--melgan-disc-pad", type=int, default=None, help="MelGAN 判别器输入时间轴补零到的帧数倍数（默认 64；0 关闭）。各层输出在原长度右侧清零后按原长度切片，数学上等价；作用是把输入形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次.")
+_AP.add_argument("--melgan-disc-ch", default=None, help="MelGAN 判别器 4 层卷积通道数（逗号分隔，默认 16,32,64,64；旧版为 32,64,128,128）。推理零开销，缩小宽度可把判别器耗时砍半.")
+_AP.add_argument("--melgan-g-every", type=int, default=None, help="MelGAN 生成器侧对抗+FM 损失每隔多少步执行一次（默认 0 跟随 --disc-update-every / AETHER_DISC_UPDATE_EVERY，通常为 2；设为 1 恢复每步执行）。按步距等比缩放损失权重以保持期望梯度一致.")
+_AP.add_argument("--cudnn-benchmark", action="store_true", help="开启 cudnn.benchmark 自动选算法（默认关闭）。声学训练输入长度逐批变化，开启后每个新长度、每个卷积都要重搜一次（实测单个卷积首调用约为已知长度的 40 倍，进程每次启动后前几千步因此明显偏慢）；MelGAN 判别器因输入已分桶补零，始终单独开启.")
 _AP.add_argument("--dropout", type=float, default=None, help="声学模型 Dropout 比例（默认 0.1，后程对 frame_decoder 退火至 0）.")
-_AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10 默认 0.05；0 关闭）.")
-_AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10 默认 0.50）.")
-_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64）.")
-_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末 25%% 混入 GT-F0 对齐 GTA 预测 Mel 的概率（默认 0.25；0 表示关闭）.")
+_AP.add_argument("--mel-gan-adv", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator LSGAN 权重（a10/a11 默认 0.05；0 关闭）.")
+_AP.add_argument("--mel-gan-fm", type=float, default=None, help="声学训练期 2D MelPatchDiscriminator Feature Matching 权重（a10/a11 默认 0.50）.")
+_AP.add_argument("--batch-size", type=int, default=None, help="可选覆写声学训练 batch_size（如 RTX 4090 覆写为 64；不指定时按显存推算，预计峰值含 MelGAN 阶段不超过显存 90%%，上限 256；bs 只取 2 的幂或 3x2 的幂）；训练步数按 steps_ref_batch/bs 等比缩放（full_quality 基准 bs=64），样本总量不变.")
+_AP.add_argument("--gta-prob", type=float, default=None, help="声码器 Stage 2 末段混入 GT-F0 对齐 GTA 预测 Mel 的概率（a11.1 默认 0.25；0 表示关闭）.")
+_AP.add_argument("--gta-start-ratio", type=float, default=None, help="声码器 Stage 2 开始混入 GTA 的进度比例（a11.1 默认 0.75，即末 25%% 低 LR 精调）.")
+_AP.add_argument("--init-from", default="", help="声学模型热启/微调权重路径（无 latest.pt 时生效，strict=False 载入，适合迭代微调避免从头训练）.")
+_AP.add_argument("--vocoder-init-from", default="", help="声码器热启/微调权重路径（无 latest.pt 时生效，默认自动跳过 Stage 1 并使用低 LR 5e-5 微调）.")
+_AP.add_argument("--skip-align-warmup", action="store_true", help="配合 --init-from 跳过前 30%% 软对齐热身，直接进入硬对齐加速微调收敛.")
+_AP.add_argument("--acoustic-steps", type=int, default=None, help="覆写声学基准训练步数（对应 steps_ref_batch，例如 28000 或热启微调 12000）.")
+_AP.add_argument("--vocoder-stage1-steps", type=int, default=None, help="覆写声码器 Stage 1 基准步数（对应 bs=8；0 表示跳过 Stage 1）.")
+_AP.add_argument("--vocoder-stage2-steps", type=int, default=None, help="覆写声码器 Stage 2 基准步数（对应 bs=8；热启微调可设为 6000-10000）.")
+_AP.add_argument("--acoustic-lr", type=float, default=None, help="覆写声学学习率（默认 4e-4；热启微调建议 1e-4-2e-4）.")
+_AP.add_argument("--vocoder-lr", type=float, default=None, help="覆写声码器学习率（默认 2e-4；--vocoder-init-from 未指定时自动降为 5e-5）.")
+_AP.add_argument("--no-dynamic-batch", action="store_true", help="关闭声学动态帧数预算组批（回退为固定 batch_size，续训旧固定 batch 断点时自动关闭）.")
+_AP.add_argument("--no-acoustic-compile", action="store_true", help="关闭声学 frame_decoder 的 torch.compile(dynamic=True) 加速.")
 _AP.add_argument("--backup-steps", type=int, default=1000)
 _AP.add_argument("--backup-minutes", type=float, default=8.0)
 _AP.add_argument("--skip-pip", action="store_true")
-_AP.add_argument("--selftest", action="store_true", help="Run frontend/v5-uv/aligner/long-streaming/vocoder/mel-disc gates, then exit.")
+_AP.add_argument("--selftest", action="store_true", help="Run frontend/v5-uv/aligner/sinks-xsa/closed-form-vocoder/dc-nyquist/mel-disc gates, then exit.")
 _AP.add_argument("--profile-steps", type=int, default=0, help="If >0, time N training steps component-wise, print breakdown, then exit.")
 _ARGS = _AP.parse_args()
 
@@ -62,14 +88,40 @@ if _ARGS.swa_window is not None:
     _os.environ["AETHER_SWA_WINDOW"] = str(_ARGS.swa_window)
 if _ARGS.chunk_size is not None:
     _os.environ["AETHER_CHUNK_SIZE"] = str(_ARGS.chunk_size)
+if _ARGS.num_sinks is not None:
+    _os.environ["AETHER_NUM_SINKS"] = str(_ARGS.num_sinks)
+if _ARGS.no_xsa:
+    _os.environ["AETHER_USE_XSA"] = "0"
 if _ARGS.frame_lookahead is not None:
     _os.environ["AETHER_FRAME_LOOKAHEAD"] = str(_ARGS.frame_lookahead)
 if _ARGS.vocoder_lookahead is not None:
     _os.environ["AETHER_VOCODER_LOOKAHEAD"] = str(_ARGS.vocoder_lookahead)
 if _ARGS.vocoder_dim is not None:
     _os.environ["AETHER_VOCODER_DIM"] = str(_ARGS.vocoder_dim)
+if _ARGS.vocoder_ffn_mult is not None:
+    _os.environ["AETHER_VOCODER_FFN_MULT"] = str(_ARGS.vocoder_ffn_mult)
 if _ARGS.vocoder_harmonics is not None:
     _os.environ["AETHER_VOCODER_HARMONICS"] = str(_ARGS.vocoder_harmonics)
+if _ARGS.vocoder_osc is not None:
+    _os.environ["AETHER_VOCODER_OSC"] = str(_ARGS.vocoder_osc)
+if _ARGS.vocoder_head is not None:
+    _os.environ["AETHER_VOCODER_HEAD"] = str(_ARGS.vocoder_head)
+if _ARGS.vocoder_rms_weight is not None:
+    _os.environ["AETHER_VOCODER_RMS_W"] = str(_ARGS.vocoder_rms_weight)
+if _ARGS.vocoder_batch_size is not None:
+    _os.environ["AETHER_VOCODER_BATCH"] = str(_ARGS.vocoder_batch_size)
+if _ARGS.vocoder_s1_batch_size is not None:
+    _os.environ["AETHER_VOCODER_S1_BS"] = str(_ARGS.vocoder_s1_batch_size)
+if _ARGS.vocoder_compile_disc:
+    _os.environ["AETHER_VOCODER_COMPILE_DISC"] = "1"
+if _ARGS.melgan_disc_pad is not None:
+    _os.environ["AETHER_MELGAN_DISC_PAD"] = str(_ARGS.melgan_disc_pad)
+if _ARGS.melgan_disc_ch is not None:
+    _os.environ["AETHER_MELGAN_DISC_CH"] = str(_ARGS.melgan_disc_ch)
+if _ARGS.melgan_g_every is not None:
+    _os.environ["AETHER_MELGAN_G_EVERY"] = str(_ARGS.melgan_g_every)
+if _ARGS.cudnn_benchmark:
+    _os.environ["AETHER_CUDNN_BENCHMARK"] = "1"
 if _ARGS.dropout is not None:
     _os.environ["AETHER_DROPOUT"] = str(_ARGS.dropout)
 if _ARGS.mel_gan_adv is not None:
@@ -80,6 +132,28 @@ if _ARGS.batch_size is not None:
     _os.environ["AETHER_BATCH_SIZE"] = str(_ARGS.batch_size)
 if _ARGS.gta_prob is not None:
     _os.environ["AETHER_GTA_PROB"] = str(_ARGS.gta_prob)
+if _ARGS.gta_start_ratio is not None:
+    _os.environ["AETHER_GTA_START_RATIO"] = str(_ARGS.gta_start_ratio)
+if _ARGS.init_from:
+    _os.environ["AETHER_INIT_FROM"] = str(_Path(_ARGS.init_from).expanduser().resolve())
+if _ARGS.vocoder_init_from:
+    _os.environ["AETHER_VOCODER_INIT_FROM"] = str(_Path(_ARGS.vocoder_init_from).expanduser().resolve())
+if _ARGS.skip_align_warmup:
+    _os.environ["AETHER_SKIP_ALIGN_WARMUP"] = "1"
+if _ARGS.acoustic_steps is not None:
+    _os.environ["AETHER_ACOUSTIC_STEPS"] = str(_ARGS.acoustic_steps)
+if _ARGS.vocoder_stage1_steps is not None:
+    _os.environ["AETHER_VOCODER_S1_STEPS"] = str(_ARGS.vocoder_stage1_steps)
+if _ARGS.vocoder_stage2_steps is not None:
+    _os.environ["AETHER_VOCODER_S2_STEPS"] = str(_ARGS.vocoder_stage2_steps)
+if _ARGS.acoustic_lr is not None:
+    _os.environ["AETHER_LR_ACOUSTIC"] = str(_ARGS.acoustic_lr)
+if _ARGS.vocoder_lr is not None:
+    _os.environ["AETHER_LR_VOCODER"] = str(_ARGS.vocoder_lr)
+if _ARGS.no_dynamic_batch:
+    _os.environ["AETHER_DYNAMIC_BATCH"] = "0"
+if _ARGS.no_acoustic_compile:
+    _os.environ["AETHER_ACOUSTIC_COMPILE"] = "0"
 if _ARGS.skip_pip:
     _os.environ["AETHER_SKIP_PIP"] = "1"
 SELFTEST = _ARGS.selftest
@@ -152,7 +226,7 @@ for p in [
 if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = os.environ.get("AETHER_CUDNN_BENCHMARK", "0") == "1"  # 默认关闭：变长输入下每个新长度、每个卷积都要重搜算法（实测单个卷积首调用 ~0.47 s，已知长度 11 ms）；--cudnn-benchmark 开启
 
 # ==============================================================================
 # 2) 用户核心配置区（单语独立训练：中文 C=4/L=8/W=48；英文 ljspeech 自动切换 C=4/L=14/W=72）
@@ -206,8 +280,16 @@ else:
 # 3) 流式一致性与伪影评测：统一 SDPA + 评测合成期关 TF32 根治 0.27 相位分叉；评测表新增 Mod_93Hz 与 Energy_Holes 指标。
 # a10 升级（v5 特征缓存）：修复 v4 清辅音 99.7% 错标 uv=1 Bug；声学训练期加入推理零开销 2D Mel Patch 判别器 + 频带加权结构损失 + 解码器末段 Dropout 退火消除发闷；
 # 声码器升级 48 阶平滑奈奎斯特 + 因果线性啁啾谐波源 + 滤波相位平滑/浊音低频噪声抑制正则消除断层电音；INT8 导出升级 per-channel + 离群层保护。
-ARCH_TAG = "a10"
+# a11 升级（复用 v5 特征缓存，效果优先 + RTF 显著提速）：
+# 1) 声学模型：ChunkLookaheadLayer 引入 2 个 NoPE Attention Sinks（稳住超长连续流式滑窗）+ Exclusive Self-Attention (XSA) 增强上下文聚合；
+#    F0/Energy 升级为 L1 + 时域一阶差分 + 句内标准差匹配 (delta_std_loss)，消除回归平调/压扁韵律；
+# 2) 因果声码器：CausalHarmonicSource 升级为闭式几何级数全奈奎斯特谐波源（零循环 O(1)、3 次 cos 替代 48 步切比雪夫递推）+
+#    因果线性啁啾 + 动态声门倾斜 r；StreamingISTFTHead 升级为 64 带 Mel 倒谱最小相位基底 + 静态相位 + 128 维精细残差复频头 +
+#    5 带非周期性 (bap) 物理控噪 + 128 帧确定性复白噪/喉音 Creak 库 + 结构化 DC/Nyquist 阻断；
+# 3) 训练策略：声码器训练引入 OLA 边缘裁剪 (512 采样)、Log-RMS 响度锚定、Stage 2 后半程 35% GT-F0 对齐 GTA 混合与判别器坍缩护栏。
+ARCH_TAG = "a11"
 DATASET_CACHE_VER = "v5"  # a10 升级 v5：FFT-YIN CMNDF + NACF + 频谱高低频比真清浊音特征缓存（本地复用已下载原始音频 ~1 分钟重建）
+EN_G2P_VER = "clause_v1"  # 英文子句级 g2p_en + 连字符切词缓存标识（仅作用于走 g2p_en 的数据集，不影响 bznsyp_v5_pool）
 FIXED_VAL_UTTS = 100
 
 SKIP_IF_DONE = True
@@ -230,6 +312,7 @@ PROFILE_PRESETS = {
         "vocoder_stage1_steps": 1000,
         "vocoder_stage2_steps": 2000,
         "acoustic_steps": 3000,
+        "steps_ref_batch": 16,  # 声学步数对应的基准 batch：步数按 steps_ref_batch / batch_size 等比缩放，样本总量恒定
         "batch_size": 16,
         "eval_max_utts": 12,
     },
@@ -239,6 +322,7 @@ PROFILE_PRESETS = {
         "vocoder_stage1_steps": 5000,
         "vocoder_stage2_steps": 20000,
         "acoustic_steps": 20000,
+        "steps_ref_batch": 16,  # 声学步数对应的基准 batch：步数按 steps_ref_batch / batch_size 等比缩放，样本总量恒定
         "batch_size": 32 if GPU_MEM_GB >= 14 else 16,  # T4 (15.6GB) 开启原生 FP16 可稳定跑 bs=32，单步吞吐翻倍且避免小 batch 对齐震荡
         "eval_max_utts": 25,
     },
@@ -248,6 +332,7 @@ PROFILE_PRESETS = {
         "vocoder_stage1_steps": 8000,
         "vocoder_stage2_steps": 42000,
         "acoustic_steps": 40000,
+        "steps_ref_batch": 64,  # 声学步数对应的基准 batch：步数按 steps_ref_batch / batch_size 等比缩放，样本总量恒定（README 标准命令与 a10 / a11 首轮配方：40000 步 × 64）
         "batch_size": 48 if GPU_MEM_GB >= 22 else 16,
         "eval_max_utts": 50,
     },
@@ -271,11 +356,31 @@ CFG = {
     "text_first_lookahead": TEXT_FIRST_LOOKAHEAD,  # Chunk 0 渐进首块前瞻 L0（英文 L=12 时默认 6，首字等待砍半；中文等于 L）
     "effective_fmax": float(os.environ.get("AETHER_EFFECTIVE_FMAX", "10500.0" if _IS_EN_DS else "12000.0")),  # LJSpeech 22.05kHz 有效带宽上限，防 11kHz 人工悬崖失真
     "stream_mel_chunk": 16,         # 稳态声码器块长 16 帧 (~171ms)，兼顾高吞吐与零接缝爆音
-    "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.25")),  # Stage 2 末 25% 低学习率阶段混入 GT-F0 对齐 GTA 预测 Mel 的比例
+    "chunk_num_sinks": int(os.environ.get("AETHER_NUM_SINKS", "2")),       # a11: 每层 2 个 NoPE Attention Sinks，稳定长滑窗连续流式
+    "chunk_use_xsa": os.environ.get("AETHER_USE_XSA", "1") != "0",         # a11: Exclusive Self-Attention，强迫头聚合邻居上下文
+    "vocoder_gta_prob": float(os.environ.get("AETHER_GTA_PROB", "0.25")),  # a11.1: Stage 2 末 25% 低 LR 温和混入 GT-F0 对齐 GTA 预测 Mel 的比例
+    "vocoder_gta_start_ratio": float(os.environ.get("AETHER_GTA_START_RATIO", "0.75")),  # a11.1: Stage 2 前 75% 纯真声锁死谐波与相位，末 25% 温和 GTA 精调
     "dropout_acoustic": float(os.environ.get("AETHER_DROPOUT", "0.1")),    # a9 全链路抗过拟合 Dropout（终结 250-epoch 过拟合）
-    "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),       # a9/a10 声码器主干宽度（配合多尺度空洞因果 ConvNeXt）
-    "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),  # a10: 24->48 阶覆盖至 10.8 kHz，消除女声 4-6 kHz 谐波硬悬崖
-    "vocoder_chirp": True,                                                         # a10: 因果后向斜率线性啁啾二次相位（零前瞻，消除四声陡降 OLA 自相消）
+    "vocoder_dim": int(os.environ.get("AETHER_VOCODER_DIM", "320")),       # a9/a10/a11 高容量声码器主干宽度（效果首位，保留 320 残差主干）
+    "vocoder_ffn_mult": float(os.environ.get("AETHER_VOCODER_FFN_MULT", "3.0")),  # a11.1: 恢复 ConvNeXt FFN 扩展比 3.0 (mid=960) 全容量，与 8 判别器保持 GAN 平衡
+    "vocoder_n_harmonics": int(os.environ.get("AETHER_VOCODER_HARMONICS", "48")),  # 仅 legacy chebyshev 模式使用；a11 闭式自动覆盖至 0.45*sr
+    "vocoder_chirp": True,                                                         # a10/a11: 因果后向斜率线性啁啾二次相位（零前瞻，消除四声陡降 OLA 自相消）
+    "vocoder_osc_mode": os.environ.get("AETHER_VOCODER_OSC", "closed_form"),       # a11.1: 音高无关频域衰减 α (Np/kHz) 闭式全奈奎斯特谐波源（零抵消误差）
+    "vocoder_head_mode": os.environ.get("AETHER_VOCODER_HEAD", "free_a11"),        # a11.1: 全容量 4x513 自由复频头（保留爆破音瞬态独立相位）+ 结构性 DC/Nyquist 置零
+    "vocoder_rms_weight": float(os.environ.get("AETHER_VOCODER_RMS_W", "0.2")),    # a11.1: Stage 2 温和 Log-RMS 响度锚定，防削波同时不压抑局部瞬态动态
+    "vocoder_batch_size": int(os.environ.get("AETHER_VOCODER_BATCH", "0")),  # 可选：声码器训练 batch_size 覆写（0 = 按显存自动：>=22GB 24 / >=14GB 16 / 其余 8）
+    "vocoder_s1_batch_size": int(os.environ.get("AETHER_VOCODER_S1_BS", "0")),  # 可选：声码器 Stage 1（纯重建无判别器）batch_size（0 = 显存>=6GB自动取32，否则跟随 voc_bs）
+    "vocoder_compile_disc": os.environ.get("AETHER_VOCODER_COMPILE_DISC", "1") != "0",  # 默认开启：Stage 2 判别器前向 torch.compile(reduce-overhead / CUDA Graph)，失败自动回退 eager
+    "vocoder_compile_backbone": os.environ.get("AETHER_VOCODER_COMPILE_BACKBONE", "1") != "0",  # 默认开启：声码器纯实数 ConvNeXt 主干 torch.compile(default / Triton 融合)，避免与判别器 CUDA Graph 冲突，失败自动回退 eager
+    "disc_update_every": max(1, int(os.environ.get("AETHER_DISC_UPDATE_EVERY", "2"))),  # 默认每 2 步更新一次判别器（声学 MelGAN + 声码器 Stage 2 通用 Lazy D-update）
+    "ram_cache": os.environ.get("AETHER_RAM_CACHE", "1") != "0",  # 默认开启：中小数据集（<=15000 条）特征/音频常驻内存，消除磁盘随机 IO
+    "vocoder_ema_decay": float(os.environ.get("AETHER_VOCODER_EMA_DECAY", "0.999")),  # 声码器 Stage 2 生成器 EMA 衰减系数（消除末段 GTA 单步波动）
+    "vram_cap_ratio": float(os.environ.get("AETHER_VRAM_CAP", "0.90")),  # 显存上限比例：各阶段 batch size 按预计峰值不超过 显存 x 该比例 推算（默认 90%）
+    "mel_gan_disc_pad_multiple": int(os.environ.get("AETHER_MELGAN_DISC_PAD", "64")),  # MelGAN 判别器输入时间轴补零到的帧数倍数（0 关闭）：形状从每批一个收敛到每桶一个，cudnn 选算法只按桶付一次
+    "mel_gan_disc_channels": tuple(int(x.strip()) for x in os.environ.get("AETHER_MELGAN_DISC_CH", "16,32,64,64").split(",") if x.strip()),  # 默认紧凑宽度 (16,32,64,64)，较旧版 (32,64,128,128) D 步提速约 2x，推理零开销
+    "mel_gan_g_every": max(0, int(os.environ.get("AETHER_MELGAN_G_EVERY", "0"))),  # MelGAN G 侧对抗+FM 步距（0=跟随 disc_update_every=2；按步距缩放损失保持期望梯度一致）
+    "vocoder_wss_weight": float(os.environ.get("AETHER_VOCODER_WSS_W", "0.0")),    # 可选冻结 WeSpeaker 声纹余弦损失（Phase 2 双语推荐 1.0）
+    "vocoder_wss_every": int(os.environ.get("AETHER_VOCODER_WSS_EVERY", "4")),     # 间隔步执行 WSS 降低显存与耗时
     "mel_gan_start_ratio": 0.50,                                                   # a10: 硬对齐锁定后平滑介入训练期 2D Mel Patch 判别器
     "mel_gan_adv_weight": float(os.environ.get("AETHER_MEL_GAN_ADV", "0.05")),     # a10: 声学 Mel LSGAN 权重（0 表示关闭）
     "mel_gan_fm_weight": float(os.environ.get("AETHER_MEL_GAN_FM", "0.50")),       # a10: 声学 Mel 特征匹配权重（高稳锐化共振峰峰谷）
@@ -283,8 +388,13 @@ CFG = {
     # 流式首包 TTFA 评测口径：t=0 记为 LLM 第一个 token 到达，文本按 tok_rate × chars_per_tok 的节奏逐字到达
     "llm_tok_rate": float(os.environ.get("AETHER_LLM_TOK_RATE", "25.0")),          # LLM 解码吞吐 (token/s)
     "llm_chars_per_tok": float(os.environ.get("AETHER_LLM_CHARS_PER_TOK", "4.0" if _IS_EN_DS else "1.5")), # 中文≈1.5汉字/tok，英文≈4字符/tok
-    "lr_acoustic": 4e-4,
-    "lr_vocoder": 2e-4,
+    "lr_acoustic": float(os.environ.get("AETHER_LR_ACOUSTIC", "4e-4")),
+    "lr_vocoder": float(os.environ.get("AETHER_LR_VOCODER", "2e-4")),
+    "init_from": os.environ.get("AETHER_INIT_FROM", "").strip(),
+    "vocoder_init_from": os.environ.get("AETHER_VOCODER_INIT_FROM", "").strip(),
+    "skip_align_warmup": os.environ.get("AETHER_SKIP_ALIGN_WARMUP", "0") == "1",
+    "dynamic_batch": os.environ.get("AETHER_DYNAMIC_BATCH", "1") != "0",
+    "acoustic_compile": os.environ.get("AETHER_ACOUSTIC_COMPILE", "1") != "0",
     "env_mode": ENV_MODE,
     "profile": EXPERIMENT_PROFILE,
     "dataset_source": DATASET_SOURCE,
@@ -296,9 +406,22 @@ CFG = {
 }
 # ★ 动态低延迟首包：需 >= vocoder_lookahead + 3（确保 embed 吐出 >=3 帧=768 采样 > 512 左裁剪，首包立即出声且再降 1 帧等待）
 CFG["stream_mel_first_chunk"] = max(6, CFG["vocoder_lookahead"] + 3)
+if os.environ.get("AETHER_ACOUSTIC_STEPS", "").strip():
+    CFG["acoustic_steps"] = max(1, int(os.environ["AETHER_ACOUSTIC_STEPS"]))
+if os.environ.get("AETHER_VOCODER_S1_STEPS", "").strip():
+    CFG["vocoder_stage1_steps"] = max(0, int(os.environ["AETHER_VOCODER_S1_STEPS"]))
+if os.environ.get("AETHER_VOCODER_S2_STEPS", "").strip():
+    CFG["vocoder_stage2_steps"] = max(0, int(os.environ["AETHER_VOCODER_S2_STEPS"]))
 _bs_override = os.environ.get("AETHER_BATCH_SIZE", "").strip()
 if _bs_override:
     CFG["batch_size"] = int(_bs_override)
+# 样本预算恒定：声学训练步数与 batch 成反比（基准 = profile 的 steps_ref_batch 对应的 acoustic_steps）。
+# --batch-size 32 即得 2 倍步数，与基准配方保持同一样本口径；学习率日程、MelGAN 介入比例与验证节奏均由缩放后的步数推导。
+def _apply_acoustic_batch(bs):
+    """声学 batch size 确定后调用（显式指定或按显存推算）：同步有效步数，样本预算恒定。"""
+    CFG["batch_size"] = int(bs)
+    CFG["acoustic_steps_eff"] = max(1, round(CFG["acoustic_steps"] * float(CFG["steps_ref_batch"]) / float(max(1, int(bs)))))
+_apply_acoustic_batch(CFG["batch_size"])
 
 CFG["run_suffix"] = f"{CFG['dataset_source']}_{CFG['profile']}_{ARCH_TAG}"
 CFG["acoustic_suffix"] = f"{CFG['run_suffix']}_fL{CFG['frame_lookahead']}"
@@ -329,9 +452,11 @@ print(f"Storage Root  : {STORAGE_ROOT}")
 print(f"Local Work    : {LOCAL_WORK}")
 if os.environ.get("HF_ENDPOINT"):
     print(f"HF Endpoint   : {os.environ['HF_ENDPOINT']}")
-print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={CFG['batch_size']} | steps={CFG['acoustic_steps']}")
+_bs_hdr = CFG['batch_size'] if (_bs_override or not torch.cuda.is_available()) else 'auto'
+_st_hdr = CFG['acoustic_steps_eff'] if (_bs_override or not torch.cuda.is_available()) else 'auto'
+print(f"Profile       : {EXPERIMENT_PROFILE} | max_train_hours={CFG['max_train_hours']}h | batch={_bs_hdr} | steps={_st_hdr}（基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放；未显式指定时按显存推算，见 [Batch Plan]）")
 print(f"Backup Cadence: every {BACKUP_EVERY_STEPS} steps or {BACKUP_EVERY_MINUTES:.1f} min (+ milestone every {SAVE_MILESTONE_EVERY} steps + SIGTERM/Ctrl+C emergency save)")
-print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, H={CFG['vocoder_n_harmonics']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']} | GTA={CFG['vocoder_gta_prob']:.0%}")
+print(f"Arch / LA     : {ARCH_TAG} ({DATASET_CACHE_VER}) | chunk_C={CFG['chunk_attn_size']}, L={CFG['text_lookahead']} (L0={CFG['text_first_lookahead']}), W={CFG['swa_window']}, sinks={CFG['chunk_num_sinks']}, xsa={CFG['chunk_use_xsa']} | frame_LA={CFG['frame_lookahead']}f | voc_LA={CFG['vocoder_lookahead']}f (dim={CFG['vocoder_dim']}, mult={CFG['vocoder_ffn_mult']}, osc={CFG['vocoder_osc_mode']}, head={CFG['vocoder_head_mode']}, first={CFG['stream_mel_first_chunk']}f) | fmax={CFG['effective_fmax']:.0f}Hz | drop={CFG['dropout_acoustic']} | MelGAN={CFG['mel_gan_adv_weight']}/{CFG['mel_gan_fm_weight']}(ch={','.join(str(x) for x in CFG['mel_gan_disc_channels'])},g={CFG['mel_gan_g_every'] or CFG['disc_update_every']}) | GTA={CFG['vocoder_gta_prob']:.0%}")
 print(f"Active Route  : {[x[0] for x in EXPERIMENTS]}")
 print("=" * 72)
 
@@ -1304,10 +1429,12 @@ class BilingualPhonemeFrontend:
     def _en_word_to_phonemes_and_bounds(self, word: str, first_bound: int = 4):
         phs = []
         en_g2p = _get_en_g2p()
+        parts = [p for p in re.split(r"-+", word) if p.strip("'")] or [word]
         if en_g2p is not None:
-            for p in en_g2p(word):
-                if f"en_{p}" in self.tok2id:
-                    phs.append(f"en_{p}")
+            for part in parts:
+                for p in en_g2p(part):
+                    if f"en_{p}" in self.tok2id:
+                        phs.append(f"en_{p}")
         if not phs:
             # 极简字母级回退（无 g2p_en 环境保底不崩）
             fallback_map = {"a": "AE1", "e": "EH1", "i": "IH1", "o": "AA1", "u": "AH1"}
@@ -1317,6 +1444,52 @@ class BilingualPhonemeFrontend:
                     phs.append(f"en_{ap}")
         bounds = [(first_bound if i == 0 else 0) for i in range(len(phs))]
         return phs, bounds
+
+    def _en_clause_to_phonemes_and_bounds(self, words: list, first_bounds: list):
+        """按英文子句一次性调用 g2p_en 以保留整句 POS 词性消歧，并在送入前拆开连字符复合词
+        （避免 g2p_en 剥离连字符后误拼如 sixty-three -> SIXTRITHE、follow-up -> FOLLOWSP）。
+        若词组切分数量与输入不一致，则仅对该子句安全回退逐词路径，确保 boundary_ids 永不错位。"""
+        en_g2p = _get_en_g2p()
+        if en_g2p is not None and words:
+            expanded = []
+            part_meta = []  # (orig_word_idx, is_word_start)
+            for wi, w in enumerate(words):
+                parts = [p for p in re.split(r"-+", w) if p.strip("'")]
+                if not parts:
+                    parts = [w]
+                for pi, part in enumerate(parts):
+                    expanded.append(part)
+                    part_meta.append((wi, pi == 0))
+            groups = []
+            cur = []
+            for p in en_g2p(" ".join(expanded)):
+                if p == " ":
+                    if cur:
+                        groups.append(cur)
+                        cur = []
+                elif f"en_{p}" in self.tok2id:
+                    cur.append(f"en_{p}")
+            if cur:
+                groups.append(cur)
+            if len(groups) == len(expanded):
+                phs, bds = [], []
+                word_has_ph = [False] * len(words)
+                for grp, (wi, _is_start) in zip(groups, part_meta):
+                    for tok in grp:
+                        phs.append(tok)
+                        if not word_has_ph[wi]:
+                            bds.append(first_bounds[wi])
+                            word_has_ph[wi] = True
+                        else:
+                            bds.append(0)
+                if all(word_has_ph):
+                    return phs, bds
+        phs, bds = [], []
+        for w, fb in zip(words, first_bounds):
+            w_phs, w_bds = self._en_word_to_phonemes_and_bounds(w, first_bound=fb)
+            phs.extend(w_phs)
+            bds.extend(w_bds)
+        return phs, bds
 
     def parse_bznsyp_prosody(self, text_with_prosody: str, line_py: str):
         """逐字符儿化感知解析标贝标注：100% 保留句中逗号/分号停顿，并把 #1/#2/#3 韵律边界按等级无损映射为 boundary_ids
@@ -1405,12 +1578,27 @@ class BilingualPhonemeFrontend:
             pattern = re.compile(rf"([\u4e00-\u9fff]+|[A-Za-z][A-Za-z'\-]*|[{re.escape(_BZ_MARK_CHARS)}]|[,\.\?!;:])")
             pending_b = 4  # 句首视为语调短语首
             en_clause_words = 0
+            en_buf_words, en_buf_bounds = [], []
+
+            def _flush_en():
+                if not en_buf_words:
+                    return
+                phs, bds = self._en_clause_to_phonemes_and_bounds(en_buf_words, en_buf_bounds)
+                for ph, bd in zip(phs, bds):
+                    tokens.append(ph if ph in self.tok2id else "<unk>")
+                    langs.append(2)
+                    bounds.append(bd)
+                en_buf_words.clear()
+                en_buf_bounds.clear()
+
             for m in pattern.finditer(norm):
                 seg = m.group(0)
                 if seg in _BZ_MARK_CHARS:
+                    _flush_en()
                     if seg != _BZ_MARK["#4"]:
                         pending_b = max(pending_b, 2 + _BZ_MARK_CHARS.index(seg))
                 elif re.match(r"^[\u4e00-\u9fff]+$", seg):
+                    _flush_en()
                     phs, bds = self._zh_span_to_phonemes_and_bounds(seg, first_bound=pending_b)
                     for ph, bd in zip(phs, bds):
                         tokens.append(ph if ph in self.tok2id else "<unk>")
@@ -1422,18 +1610,17 @@ class BilingualPhonemeFrontend:
                     core = seg.strip("'-").lower()
                     promoted = (pending_b == 2 and en_clause_words >= 4 and core in _EN_PHRASE_BREAK_WORDS)
                     first_b = 3 if promoted else pending_b
-                    phs, bds = self._en_word_to_phonemes_and_bounds(seg, first_bound=first_b)
-                    for ph, bd in zip(phs, bds):
-                        tokens.append(ph if ph in self.tok2id else "<unk>")
-                        langs.append(2)
-                        bounds.append(bd)
+                    en_buf_words.append(seg)
+                    en_buf_bounds.append(first_b)
                     en_clause_words = 1 if promoted else (en_clause_words + 1)
                     pending_b = 2
                 else:
+                    _flush_en()
                     if seg in self.tok2id:
                         tokens.append(seg); langs.append(0); bounds.append(0)
                     pending_b = 4  # 标点之后视为语调短语首
                     en_clause_words = 0
+            _flush_en()
 
         tokens.append("<eos>")
         langs.append(0)
@@ -1546,12 +1733,13 @@ class LookaheadConv1d(nn.Module):
 
 
 class CausalConvNeXtBlock(nn.Module):
-    def __init__(self, d_model: int, kernel_size: int = 5, mult: int = 3, dilation: int = 1, dropout: float = 0.0):
+    def __init__(self, d_model: int, kernel_size: int = 5, mult: float = 3.0, dilation: int = 1, dropout: float = 0.0):
         super().__init__()
+        mid_dim = int(round(d_model * float(mult)))
         self.dwconv = CausalConv1d(d_model, d_model, kernel_size=kernel_size, groups=d_model, dilation=dilation)
         self.norm = nn.LayerNorm(d_model)
-        self.pw1 = nn.Linear(d_model, d_model * mult)
-        self.pw2 = nn.Linear(d_model * mult, d_model)
+        self.pw1 = nn.Linear(d_model, mid_dim)
+        self.pw2 = nn.Linear(mid_dim, d_model)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1809,25 +1997,39 @@ class SWABackbone(nn.Module):
         return h, {"la": la_st, "layers": new_layers}
 
 
+def _exclusive_self_attention_proj(y: torch.Tensor, v_q: torch.Tensor) -> torch.Tensor:
+    """a11 Exclusive Self-Attention (XSA)：以 FP32 从注意力输出中正交剔除自身 Value 分量，
+    强迫有限滑窗注意力头专注聚合邻居上下文而非退化为自环（零新增参数、流式/离线严格等价）。"""
+    yf, vf = y.float(), v_q.float()
+    v_norm_sq = (vf * vf).sum(dim=-1, keepdim=True) + 1e-6
+    return (yf - ((yf * vf).sum(dim=-1, keepdim=True) / v_norm_sq) * vf).to(y.dtype)
+
+
 class ChunkLookaheadLayer(nn.Module):
-    """★ 主力单层分块深前瞻注意力 + 因果 ConvNeXt（a5 局部窗口相对 RoPE 升级版）：
+    """★ 主力单层分块深前瞻注意力 + 因果 ConvNeXt（a11 局部相对 RoPE + NoPE Attention Sinks + XSA 升级版）：
     - 在当前 [commit_chunk C + lookahead L] 窗口内做完整双向自注意力，同时因果读取长度 <= W 的历史 KV Cache；
     - KV Cache 存储【未旋转 K】，每次将当前窗口锚定在局部坐标 W、历史锚定在 [W-past_len, W)，固定 RoPE 表长仅需 <= 128，
-      多句连续流式数小时不重置状态亦严格 O(1)、零表重分配、零大角度外推误差；
+      并前置 num_sinks 个不加 RoPE 的可学习虚拟 Sink KV，多句连续流式数小时不重置状态亦严格 O(1)、零注意力坍缩；
+    - 可选启用 Exclusive Self-Attention (XSA) 剔除自环分量，提升多音字消歧与三声变调上下文利用率；
     - 算完仅提交前 commit_len 个 token 的 KV 与卷积缓存，彻底丢弃 lookahead 状态，多层堆叠零前瞻膨胀；
     - 训练期 forward_windows 层主序零 chunk 循环全并行，与流式 forward_chunk 逐元素数学等价。"""
 
-    def __init__(self, d_model: int = 256, n_heads: int = 4, window_size: int = 48, dropout: float = 0.0):
+    def __init__(self, d_model: int = 256, n_heads: int = 4, window_size: int = 48, dropout: float = 0.0, num_sinks: int = 2, use_xsa: bool = True):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.window_size = window_size
         self.dropout = dropout
+        self.num_sinks = int(num_sinks)
+        self.use_xsa = bool(use_xsa)
         self.norm1 = nn.LayerNorm(d_model)
         self.qkv = nn.Linear(d_model, d_model * 3, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.attn_drop = nn.Dropout(dropout)
+        if self.num_sinks > 0:
+            self.sink_k = nn.Parameter(torch.randn(1, n_heads, self.num_sinks, self.head_dim) * 0.02)
+            self.sink_v = nn.Parameter(torch.randn(1, n_heads, self.num_sinks, self.head_dim) * 0.02)
         self.conv = CausalConvNeXtBlock(d_model, kernel_size=5, mult=2, dropout=dropout)
         _pos = torch.arange(128, dtype=torch.float32)
         _inv = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
@@ -1877,15 +2079,29 @@ class ChunkLookaheadLayer(nn.Module):
         q_rot = _apply_rope_with_cache(q, cos[W : W + q_len][None, None, :, :], sin[W : W + q_len][None, None, :, :])
         k_all = _apply_rope_with_cache(k_cat_raw, cos[off : off + past_len + M][None, None, :, :], sin[off : off + past_len + M][None, None, :, :])
 
-        # a9: 统一使用 F.scaled_dot_product_attention，与离线 forward_windows 走同一注意力内核消除 CUDA 数值漂移
         attn_mask = None
         if win_mask is not None:
             key_valid = torch.cat([torch.ones(B, past_len, device=x_win.device, dtype=torch.bool), win_mask], dim=1)
             attn_mask = key_valid[:, None, None, :]
+        if self.num_sinks > 0:
+            sk = self.sink_k.to(dtype=k_all.dtype).expand(B, -1, -1, -1)
+            sv = self.sink_v.to(dtype=v_all.dtype).expand(B, -1, -1, -1)
+            k_attn = torch.cat([sk, k_all], dim=2)
+            v_attn = torch.cat([sv, v_all], dim=2)
+            if attn_mask is not None:
+                sink_valid = torch.ones(B, 1, 1, self.num_sinks, device=x_win.device, dtype=torch.bool)
+                attn_mask = torch.cat([sink_valid, attn_mask], dim=-1)
+        else:
+            k_attn, v_attn = k_all, v_all
+
+        # a9/a11: 统一使用 F.scaled_dot_product_attention，与离线 forward_windows 走同一注意力内核消除 CUDA 数值漂移
         out = F.scaled_dot_product_attention(
-            q_rot, k_all, v_all, attn_mask=attn_mask,
+            q_rot, k_attn, v_attn, attn_mask=attn_mask,
             dropout_p=(self.dropout if self.training else 0.0),
-        ).transpose(1, 2).reshape(B, q_len, D)
+        )
+        if self.use_xsa:
+            out = _exclusive_self_attention_proj(out, v[:, :, :q_len, :])
+        out = out.transpose(1, 2).reshape(B, q_len, D)
         h = x_win[:, :q_len, :] + self.attn_drop(self.out_proj(out))
 
         pad_left = self.conv.dwconv.pad_left
@@ -1906,7 +2122,7 @@ class ChunkLookaheadLayer(nn.Module):
         chunk_size: int,
         output_commit_only: bool = False,
     ) -> torch.Tensor:
-        """层主序全窗口零循环并行前向（局部窗口相对 RoPE + Attention + ConvNeXt 同步向量化）。"""
+        """层主序全窗口零循环并行前向（局部窗口相对 RoPE + NoPE Sinks + XSA + ConvNeXt 同步向量化）。"""
         B, N, M, D = x_win.shape
         C, W = chunk_size, self.window_size
         H, dh = self.n_heads, self.head_dim
@@ -1941,13 +2157,27 @@ class ChunkLookaheadLayer(nn.Module):
         q_rot = _apply_rope_with_cache(q, cos[W : W + q_len][None, None, None, :, :], sin[W : W + q_len][None, None, None, :, :])
         k_all = _apply_rope_with_cache(k_cat_raw, cos[: W + M][None, None, None, :, :], sin[: W + M][None, None, None, :, :])
 
+        if self.num_sinks > 0:
+            sk = self.sink_k.to(dtype=k_all.dtype).unsqueeze(1).expand(B, N, -1, -1, -1)
+            sv = self.sink_v.to(dtype=v_all.dtype).unsqueeze(1).expand(B, N, -1, -1, -1)
+            k_attn = torch.cat([sk, k_all], dim=3)
+            v_attn = torch.cat([sv, v_all], dim=3)
+            sink_valid = torch.ones(B, N, self.num_sinks, device=x_win.device, dtype=torch.bool)
+            key_valid_attn = torch.cat([sink_valid, key_valid], dim=2)
+            total_k = self.num_sinks + W + M
+        else:
+            k_attn, v_attn, key_valid_attn, total_k = k_all, v_all, key_valid, W + M
+
         out = F.scaled_dot_product_attention(
             q_rot.reshape(B * N, H, q_len, dh),
-            k_all.reshape(B * N, H, W + M, dh),
-            v_all.reshape(B * N, H, W + M, dh),
-            attn_mask=key_valid.reshape(B * N, 1, 1, W + M),
+            k_attn.reshape(B * N, H, total_k, dh),
+            v_attn.reshape(B * N, H, total_k, dh),
+            attn_mask=key_valid_attn.reshape(B * N, 1, 1, total_k),
             dropout_p=(self.dropout if self.training else 0.0),
         )
+        if self.use_xsa:
+            v_q = v[:, :, :, :q_len, :].reshape(B * N, H, q_len, dh)
+            out = _exclusive_self_attention_proj(out, v_q)
         out = out.transpose(1, 2).reshape(B, N, q_len, D)
         h = x_win[:, :, :q_len, :] + self.attn_drop(self.out_proj(out))
 
@@ -1964,16 +2194,18 @@ class ChunkLookaheadLayer(nn.Module):
 
 
 class ChunkLookaheadBackbone(nn.Module):
-    """★ AetherTTS 唯一主力流式输入主干：5 层深双向分块前瞻注意力（中文 C=4, L=8, W=48；英文 C=4, L=12, L0=6, W=72）。"""
+    """★ AetherTTS 唯一主力流式输入主干：5 层深双向分块前瞻注意力（中文 C=4, L=8, W=48；英文 C=4, L=12, L0=6, W=72；a11 含 2 NoPE Sinks + XSA）。"""
 
-    def __init__(self, d_model: int = 256, chunk_size: int = 4, lookahead: int = 8, n_layers: int = 5, n_heads: int = 4, window_size: int = 48, dropout: float = 0.0, first_lookahead: int = None):
+    def __init__(self, d_model: int = 256, chunk_size: int = 4, lookahead: int = 8, n_layers: int = 5, n_heads: int = 4, window_size: int = 48, dropout: float = 0.0, first_lookahead: int = None, num_sinks: int = 2, use_xsa: bool = True):
         super().__init__()
         self.is_streaming = True
         self.d_model = d_model
         self.chunk_size = chunk_size
         self.lookahead = lookahead
         self.first_lookahead = lookahead if first_lookahead is None else max(1, min(int(first_lookahead), lookahead))
-        self.layers = nn.ModuleList([ChunkLookaheadLayer(d_model, n_heads=n_heads, window_size=window_size, dropout=dropout) for _ in range(n_layers)])
+        self.num_sinks = int(num_sinks)
+        self.use_xsa = bool(use_xsa)
+        self.layers = nn.ModuleList([ChunkLookaheadLayer(d_model, n_heads=n_heads, window_size=window_size, dropout=dropout, num_sinks=self.num_sinks, use_xsa=self.use_xsa) for _ in range(n_layers)])
 
     def _run_window(self, win: torch.Tensor, layer_states: list, commit_len: int, win_mask: torch.Tensor = None):
         h = win
@@ -2270,7 +2502,8 @@ def forward_sum_loss(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_le
     key_inds = torch.arange(T_max + 1, device=device, dtype=torch.long)
     lp = lp.masked_fill(key_inds.view(1, 1, -1) > text_lens.view(B, 1, 1), -1e9)
     log_probs = F.log_softmax(lp, dim=-1).transpose(0, 1)
-    targets = torch.cat([torch.arange(1, int(tl.item()) + 1, device=device, dtype=torch.long) for tl in text_lens])
+    # 单次 GPU->CPU 同步取回全部文本长度：逐句 tl.item() 每步触发 B 次同步并反复排空 GPU 流水线（CPU 侧热点）
+    targets = torch.cat([torch.arange(1, int(tl) + 1, device=device, dtype=torch.long) for tl in text_lens.tolist()])
     return F.ctc_loss(log_probs, targets, mel_lens, text_lens, blank=0, zero_infinity=True)
 
 
@@ -2298,12 +2531,61 @@ def viterbi_monotonic_alignment_ref(attn_logprob: torch.Tensor, text_lens: torch
     return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
 
+_VITERBI_NUMBA_KERNEL = None
+try:
+    from numba import njit as _nb_njit, prange as _nb_prange
+
+    def _viterbi_numba_impl(lp, txt_np, mel_np):
+        B, F_max, T_max = lp.shape
+        attn_hard = np.zeros((B, F_max, T_max), dtype=np.float32)
+        durations = np.zeros((B, T_max), dtype=np.int64)
+        for b in _nb_prange(B):
+            Fm = mel_np[b]
+            Tm = txt_np[b]
+            if Fm <= 0 or Tm <= 0:
+                continue
+            if Fm > F_max:
+                Fm = F_max
+            if Tm > T_max:
+                Tm = T_max
+            dp = np.full((F_max, T_max), np.float32(-1e9), dtype=np.float32)
+            dp[0, 0] = lp[b, 0, 0]
+            for f in range(1, F_max):
+                dp[f, 0] = dp[f - 1, 0] + lp[b, f, 0]
+                t_hi = f + 1 if f + 1 < T_max else T_max
+                for t in range(1, t_hi):
+                    a = dp[f - 1, t]
+                    c = dp[f - 1, t - 1]
+                    dp[f, t] = (a if a >= c else c) + lp[b, f, t]
+            tb = Tm - 1
+            for f in range(Fm - 1, -1, -1):
+                durations[b, tb] += 1
+                attn_hard[b, f, tb] = 1.0
+                if f > 0 and tb > 0:
+                    if (dp[f - 1, tb - 1] > dp[f - 1, tb]) or (f <= tb):
+                        tb -= 1
+        return attn_hard, durations
+
+    try:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True, cache=True)(_viterbi_numba_impl)
+    except Exception:
+        _VITERBI_NUMBA_KERNEL = _nb_njit(parallel=True)(_viterbi_numba_impl)
+except Exception:
+    _VITERBI_NUMBA_KERNEL = None
+
+
 @torch.no_grad()
 def viterbi_monotonic_alignment(attn_logprob: torch.Tensor, text_lens: torch.Tensor, mel_lens: torch.Tensor):
     B, F_max, T_max = attn_logprob.shape
     lp = attn_logprob.detach().cpu().float().numpy()
     mel_np = mel_lens.detach().cpu().numpy().astype(np.int64)
     txt_np = text_lens.detach().cpu().numpy().astype(np.int64)
+
+    if _VITERBI_NUMBA_KERNEL is not None and F_max > 0 and T_max > 0 and B > 0:
+        attn_hard, durations = _VITERBI_NUMBA_KERNEL(
+            np.ascontiguousarray(lp), np.ascontiguousarray(txt_np), np.ascontiguousarray(mel_np)
+        )
+        return torch.from_numpy(attn_hard).to(attn_logprob.device), torch.from_numpy(durations).to(attn_logprob.device)
 
     dp = np.full((B, F_max, T_max), -1e9, dtype=np.float32)
     if F_max > 0:
@@ -2521,10 +2803,11 @@ def mel_structure_loss(mel_pred: torch.Tensor, mel_gt: torch.Tensor, mel_mask: t
 class _MelPatchSubDisc(nn.Module):
     """单尺度 2D 频谱块判别器（仅声学训练期使用，推理/ONNX 完全剥离、零参数零延迟开销）。"""
 
-    def __init__(self, kernels, strides):
+    def __init__(self, kernels, strides, channels=(16, 32, 64, 64)):
         super().__init__()
         wn = getattr(nn.utils.parametrizations, "weight_norm", None) or nn.utils.weight_norm
-        chs = [1, 32, 64, 128, 128]
+        chs = [1] + [int(c) for c in channels]
+        assert len(chs) == len(kernels) + 1, f"channels length mismatch: {channels} vs kernels {len(kernels)}" 
         layers = []
         for idx, (k, s) in enumerate(zip(kernels, strides)):
             pad = (k[0] // 2, k[1] // 2)
@@ -2532,13 +2815,17 @@ class _MelPatchSubDisc(nn.Module):
         layers.append(wn(nn.Conv2d(chs[-1], 1, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))))
         self.convs = nn.ModuleList(layers)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, valid_lens=None):
         fmap = []
         h = x
         for i, conv in enumerate(self.convs):
             h = conv(h)
             if i < len(self.convs) - 1:
                 h = F.leaky_relu(h, 0.2)
+            if valid_lens is not None and i < len(self.convs) - 1:
+                # 输入被补零到固定桶时，把每层输出在未补零长度右侧的部分清零，恢复"隐式零补边"的语义：
+                # 否则输入补零区经卷积产生的边界响应会逐层向右扩散，与不补零的前向在边界处不一致
+                h = h * (torch.arange(h.shape[-1], device=h.device) < int(valid_lens[i])).to(h.dtype)
             fmap.append(h)
         return h.flatten(1, -1), fmap
 
@@ -2549,18 +2836,44 @@ class MelPatchDiscriminator(nn.Module):
     - 分支 2（多帧协同发音判别器）：大感受野 2D 卷积捕捉跨帧起振瞬态与音节动态起伏。
     配合 Feature Matching 在硬对齐锁定后介入，从根源打破纯 L1 回归导致的 Mel 过平滑与发闷感。"""
 
-    def __init__(self):
+    def __init__(self, pad_multiple: int = 64, channels=(16, 32, 64, 64)):
         super().__init__()
+        # 输入时间轴补零到的帧数倍数：形状从"每批一个"收敛到每 N 帧一桶，cudnn 选算法 / 建执行计划只按桶付一次（0 关闭）
+        self.pad_multiple = max(0, int(pad_multiple))
+        self.channels = tuple(int(c) for c in channels)
         self.discs = nn.ModuleList([
             _MelPatchSubDisc(
                 kernels=[(5, 3), (5, 3), (3, 3), (3, 3)],
                 strides=[(2, 1), (2, 1), (2, 2), (1, 1)],
+                channels=self.channels,
             ),
             _MelPatchSubDisc(
                 kernels=[(7, 5), (5, 5), (3, 3), (3, 3)],
                 strides=[(2, 2), (2, 2), (2, 1), (1, 1)],
+                channels=self.channels,
             ),
         ])
+
+    @staticmethod
+    def _time_lens(sub: _MelPatchSubDisc, t: int):
+        """子判别器各卷积层输出的时间轴长度（只由核宽 / 步长 / 补零决定）。"""
+        outs = []
+        for conv in sub.convs:
+            k, s, p = conv.kernel_size[1], conv.stride[1], conv.padding[1]
+            t = (t + 2 * p - k) // s + 1
+            outs.append(int(t))
+        return outs
+
+    def _slice_time(self, sub: _MelPatchSubDisc, t_in: int, t_pad: int, ro, rf, fo, ff):
+        """把按 t_pad 补零算出的输出切回未补零（t_in）时的时间范围；末层展平输出按 [B, C*H, T] 还原后切片。"""
+        lens, pad_lens = self._time_lens(sub, t_in), self._time_lens(sub, t_pad)
+        w = pad_lens[-1]
+        assert rf[-1].shape[-1] == w and ff[-1].shape[-1] == w, "BUG: MelPatchDiscriminator output length mismatch"
+        ro = ro.reshape(ro.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        fo = fo.reshape(fo.shape[0], -1, w)[:, :, : lens[-1]].flatten(1)
+        rf = [f[..., :n] for f, n in zip(rf, lens)]
+        ff = [f[..., :n] for f, n in zip(ff, lens)]
+        return ro, rf, fo, ff
 
     def forward(self, mel_real: torch.Tensor, mel_fake: torch.Tensor, mel_mask: torch.Tensor = None, no_grad_real: bool = False, n_mels_valid: int = None):
         # 严格将 padding 帧与超带宽无效高频 bin（如 LJSpeech >11kHz 悬崖）在真/假 Mel 上同步清零，杜绝判别器作弊或浪费容量
@@ -2575,20 +2888,61 @@ class MelPatchDiscriminator(nn.Module):
             fmask = (torch.arange(mel_real.shape[1], device=mel_real.device) < int(n_mels_valid)).to(mel_real.dtype).view(1, 1, -1, 1)
             xr = xr * fmask
             xf = xf * fmask
+        # 时间轴按 pad_multiple 补零到固定桶（补的是已被掩码清零的静音帧）：
+        # 每层输出在原长度右侧清零（恢复隐式零补边）、算完再按各层原时间长度切回：逐元素等价于不补零的前向，
+        # 但输入形状从"每批一个"收敛到每桶一个，cudnn 选算法 / 建执行计划只按桶付一次（变长输入时判别器更新步会慢一个数量级）。
+        t_in = int(xr.shape[-1])
+        t_pad = ((t_in + self.pad_multiple - 1) // self.pad_multiple) * self.pad_multiple if self.pad_multiple > 0 else t_in
+        if t_pad > t_in:
+            xr = F.pad(xr, (0, t_pad - t_in))
+            xf = F.pad(xf, (0, t_pad - t_in))
         ro_l, fo_l, rf_l, ff_l = [], [], [], []
         for d in self.discs:
+            vl = self._time_lens(d, t_in) if t_pad > t_in else None
             if no_grad_real:
                 with torch.no_grad():
-                    ro, rf = d(xr)
+                    ro, rf = d(xr, valid_lens=vl)
             else:
-                ro, rf = d(xr)
-            fo, ff = d(xf)
+                ro, rf = d(xr, valid_lens=vl)
+            fo, ff = d(xf, valid_lens=vl)
+            if vl is not None:
+                ro, rf, fo, ff = self._slice_time(d, t_in, t_pad, ro, rf, fo, ff)
             ro_l.append(ro); fo_l.append(fo); rf_l.append(rf); ff_l.append(ff)
         return ro_l, fo_l, rf_l, ff_l
 
 
+def prosody_delta_std_loss(pred: torch.Tensor, target: torch.Tensor, valid_mask: torch.Tensor, weights: torch.Tensor = None):
+    """a11 韵律轨迹与动态范围损失（推理零开销）：
+    L1 + 0.35 * 连续有效帧一阶差分 L1 + 0.35 * 句内标准差匹配，
+    防止纯 L1 回归把四声调型与能量起伏向条件均值压平。返回 (total_loss, base_l1_detached)。"""
+    pf, tf = pred.float(), target.float()
+    vm = valid_mask.bool()
+    mf = vm.to(torch.float32)
+    mw = mf * weights.float() if weights is not None else mf
+    l1 = (torch.abs(pf - tf) * mw).sum() / mw.sum().clamp(min=1.0)
+    if pf.shape[1] > 1:
+        pm = vm[:, 1:] & vm[:, :-1]
+        pw = pm.to(torch.float32)
+        if weights is not None:
+            pw = pw * (0.5 * (weights[:, 1:].float() + weights[:, :-1].float()))
+        dp = pf[:, 1:] - pf[:, :-1]
+        dg = tf[:, 1:] - tf[:, :-1]
+        l_delta = (torch.abs(dp - dg) * pw).sum() / pw.sum().clamp(min=1.0)
+    else:
+        l_delta = pf.new_zeros(())
+    cnt = mf.sum(dim=1)
+    cnt_safe = cnt.clamp(min=1.0).unsqueeze(1)
+    mean_p = (pf * mf).sum(dim=1, keepdim=True) / cnt_safe
+    mean_g = (tf * mf).sum(dim=1, keepdim=True) / cnt_safe
+    std_p = (((pf - mean_p).square() * mf).sum(dim=1) / cnt.clamp(min=1.0) + 1e-5).sqrt()
+    std_g = (((tf - mean_g).square() * mf).sum(dim=1) / cnt.clamp(min=1.0) + 1e-5).sqrt()
+    has4 = (cnt >= 4.0).to(torch.float32)
+    l_std = (torch.abs(std_p - std_g) * has4).sum() / has4.sum().clamp(min=1.0)
+    return (l1 + 0.35 * l_delta + 0.35 * l_std).to(pred.dtype), l1.detach()
+
+
 class AetherAcousticModel(nn.Module):
-    def __init__(self, vocab_size: int, backbone_type: str = "chunk_attn", d_model: int = 256, n_mels: int = 100, k_left: int = 3, lookahead: int = 8, swa_window: int = 48, chunk_size: int = 4, frame_lookahead: int = 2, dropout: float = 0.1, first_lookahead: int = None, effective_fmax: float = None, init_dur_bias: float = 9.0):
+    def __init__(self, vocab_size: int, backbone_type: str = "chunk_attn", d_model: int = 256, n_mels: int = 100, k_left: int = 3, lookahead: int = 8, swa_window: int = 48, chunk_size: int = 4, frame_lookahead: int = 2, dropout: float = 0.1, first_lookahead: int = None, effective_fmax: float = None, init_dur_bias: float = 9.0, num_sinks: int = 2, use_xsa: bool = True):
         super().__init__()
         self.backbone_type = backbone_type
         self.d_model = d_model
@@ -2598,6 +2952,8 @@ class AetherAcousticModel(nn.Module):
         self.effective_fmax = effective_fmax
         self.frame_lookahead = frame_lookahead
         self.dropout = dropout
+        self.num_sinks = int(num_sinks)
+        self.use_xsa = bool(use_xsa)
         self.phoneme_emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
         self.lang_emb = nn.Embedding(4, d_model)
         self.boundary_emb = nn.Embedding(5, d_model)  # 0 音素内 / 1 词内音节首 / 2 韵律词首 / 3 韵律短语首 / 4 语调短语首
@@ -2614,7 +2970,7 @@ class AetherAcousticModel(nn.Module):
         elif backbone_type == "swa":
             self.backbone = SWABackbone(d_model=d_model, k_left=k_left, lookahead=lookahead, n_layers=5, n_heads=4, window_size=swa_window)
         elif backbone_type == "chunk_attn":
-            self.backbone = ChunkLookaheadBackbone(d_model=d_model, chunk_size=chunk_size, lookahead=lookahead, n_layers=5, n_heads=4, window_size=swa_window, dropout=dropout, first_lookahead=self.first_lookahead)
+            self.backbone = ChunkLookaheadBackbone(d_model=d_model, chunk_size=chunk_size, lookahead=lookahead, n_layers=5, n_heads=4, window_size=swa_window, dropout=dropout, first_lookahead=self.first_lookahead, num_sinks=self.num_sinks, use_xsa=self.use_xsa)
         elif backbone_type == "gdn":
             self.backbone = GatedDeltaNetBackbone(d_model=d_model, k_left=k_left, lookahead=lookahead, n_layers=5, n_heads=4)
         else:
@@ -2673,18 +3029,23 @@ class AetherAcousticModel(nn.Module):
         h_frame = h_frame + self._frame_phase_embed(durations, h_frame.shape[1], h_frame.dtype)
         return h_frame * valid.to(h_frame.dtype), out_lens
 
-    def _condition_decoder(self, h_pre: torch.Tensor, f0_val: torch.Tensor, uv_prob: torch.Tensor, e_val: torch.Tensor, mel_mask: torch.Tensor = None, return_coarse: bool = False):
+    def _condition_decoder(self, h_pre: torch.Tensor, f0_val: torch.Tensor, uv_prob: torch.Tensor, e_val: torch.Tensor, mel_mask: torch.Tensor = None, return_coarse: bool = False, decoder_fn=None):
         # 清音帧 (uv_prob -> 0) 自动屏蔽伪插值 F0，杜绝清擦音/塞擦音声母被谐波污染
         f0_voiced = (f0_val * uv_prob).unsqueeze(-1)
         h_dec = h_pre + self.f0_emb(f0_voiced) + self.uv_emb(uv_prob.unsqueeze(-1)) + self.energy_emb(e_val.unsqueeze(-1))
         if mel_mask is not None:
             h_dec = h_dec * mel_mask[:, :, None].to(h_pre.dtype)
         mel_coarse = None
-        mid_idx = len(self.frame_decoder) // 2 - 1
-        for idx, blk in enumerate(self.frame_decoder):
-            h_dec = blk(h_dec)
-            if return_coarse and idx == mid_idx and not isinstance(self.mel_coarse_out, nn.Identity):
-                mel_coarse = self.mel_coarse_out(h_dec).transpose(1, 2)
+        if decoder_fn is not None:
+            h_dec, h_mid = decoder_fn(h_dec)
+            if return_coarse and h_mid is not None and not isinstance(self.mel_coarse_out, nn.Identity):
+                mel_coarse = self.mel_coarse_out(h_mid).transpose(1, 2)
+        else:
+            mid_idx = len(self.frame_decoder) // 2 - 1
+            for idx, blk in enumerate(self.frame_decoder):
+                h_dec = blk(h_dec)
+                if return_coarse and idx == mid_idx and not isinstance(self.mel_coarse_out, nn.Identity):
+                    mel_coarse = self.mel_coarse_out(h_dec).transpose(1, 2)
         mel_final = self.mel_out(h_dec).transpose(1, 2)
         return (mel_final, mel_coarse) if return_coarse else mel_final
 
@@ -2697,7 +3058,7 @@ class AetherAcousticModel(nn.Module):
         mel_out = self._condition_decoder(h_pre, f0_pred, uv_prob, e_pred, mel_mask=None)
         return mel_out, f0_pred, uv_prob, e_pred
 
-    def forward_train(self, phoneme_ids, lang_ids, text_lens, mel_gt, f0_gt, energy_gt, mel_lens, step_ratio: float = 1.0, boundary_ids: torch.Tensor = None, uv_gt: torch.Tensor = None):
+    def forward_train(self, phoneme_ids, lang_ids, text_lens, mel_gt, f0_gt, energy_gt, mel_lens, step_ratio: float = 1.0, boundary_ids: torch.Tensor = None, uv_gt: torch.Tensor = None, decoder_fn=None):
         B, T_max = phoneme_ids.shape
         F_max = mel_gt.shape[-1]
         text_mask = torch.arange(T_max, device=phoneme_ids.device)[None, :] < text_lens[:, None]
@@ -2746,7 +3107,9 @@ class AetherAcousticModel(nn.Module):
         # 二值化损失严格对归一化 log(attn_soft) 求交叉熵（与 NeMo/FastPitch BinLoss 一致，不混入未归一化先验偏置）
         loss_bin = -(attn_hard * attn_logprob_norm * mel_mask[:, :, None]).sum() / mel_mask.sum().clamp(min=1)
         # 二值化退火推迟至 0.30->0.60 且带防坍缩动态熔断：若 dur==1 > 35%，立即关停 loss_bin 绝不强化错误硬路径
-        bin_weight = 0.0 if (step_ratio < 0.30 or dur1_ratio.item() > 0.35) else min(1.0, (step_ratio - 0.30) / 0.30)
+        # 熔断因子留在 GPU 上（0/1 常量张量，在 loss_bin 处相乘），避免每步 dur1_ratio.item() 触发同步；数值与逐项判定完全一致
+        bin_gate = 1.0 - (dur1_ratio > 0.35).float()
+        bin_weight = 0.0 if step_ratio < 0.30 else min(1.0, (step_ratio - 0.30) / 0.30)
 
         # 对 dur_predictor 输入做 0.1x 梯度缩放（防止早期离散 Viterbi 时长噪声冲刷文本主干）
         h_dur_in = h_txt.detach() + 0.1 * (h_txt - h_txt.detach())
@@ -2773,10 +3136,10 @@ class AetherAcousticModel(nn.Module):
         f0_w = torch.ones((B, F_max), device=mel_gt.device, dtype=f0_pred.dtype)
         f0_w = torch.where(is_tail, f0_w * 1.5, f0_w)
         f0_w = torch.where(has_expr_punc[:, None], f0_w * 1.8, f0_w)
-        f0_m = voiced_mask.to(f0_pred.dtype) * f0_w
-        loss_f0 = (F.l1_loss(f0_pred, f0_gt, reduction="none") * f0_m).sum() / f0_m.sum().clamp(min=1)
+        # a11: F0 与 Energy 改用 delta_std_loss（L1 + 时域斜率 + 句内动态范围），消除回归平调与压扁重音
+        loss_f0, loss_f0_l1 = prosody_delta_std_loss(f0_pred, f0_gt, voiced_mask, weights=f0_w)
         loss_uv = (F.binary_cross_entropy_with_logits(uv_logit.float(), uv_gt.float(), reduction="none") * mel_mask).sum() / mel_mask.sum().clamp(min=1)
-        loss_energy = (F.l1_loss(energy_pred, energy_gt, reduction="none") * mel_mask).sum() / mel_mask.sum().clamp(min=1)
+        loss_energy, loss_energy_l1 = prosody_delta_std_loss(energy_pred, energy_gt, mel_mask)
 
         # 预测特征 Scheduled Sampling（0.35 -> 0.80 线性升至 65%；验证期 100% 用预测特征）
         p_sched = 1.0 if (not self.training) else (0.0 if step_ratio < 0.35 else min(0.65, (step_ratio - 0.35) / 0.45 * 0.65))
@@ -2785,7 +3148,7 @@ class AetherAcousticModel(nn.Module):
         uv_in = uv_prob.detach() if use_pred else uv_gt.to(h_pre.dtype)
         e_in = energy_pred.detach() if use_pred else energy_gt
 
-        mel_pred, mel_coarse = self._condition_decoder(h_pre, f0_in, uv_in, e_in, mel_mask=mel_mask, return_coarse=True)
+        mel_pred, mel_coarse = self._condition_decoder(h_pre, f0_in, uv_in, e_in, mel_mask=mel_mask, return_coarse=True, decoder_fn=decoder_fn)
         m_denom = mel_mask.sum().clamp(min=1) * self.n_mels
         freq_w = get_mel_freq_weights(self.n_mels, mel_pred.device, mel_pred.dtype, effective_fmax=self.effective_fmax)
         loss_mel = (F.l1_loss(mel_pred, mel_gt, reduction="none") * freq_w * mel_mask[:, None, :]).sum() / m_denom
@@ -2819,17 +3182,17 @@ class AetherAcousticModel(nn.Module):
             + 0.35 * loss_align_aux
             + 0.50 * loss_dur
             + 0.50 * loss_f0
-            + 0.25 * loss_uv
+            + 0.35 * loss_uv  # a11.1: 补偿 prosody_delta_std_loss 放大 F0 梯度后在共享 f0_uv_predictor 主干上对清浊音分类的挤压
             + 0.25 * loss_energy
             + 0.50 * loss_align
-            + 0.15 * bin_weight * loss_bin
+            + 0.15 * bin_weight * loss_bin * bin_gate
         )
         bos_ratio = (dur_gt[:, 0].float() / mel_lens.float().clamp(min=1)).mean().detach()
         return {
             "loss": total_loss, "mel": loss_mel.detach(), "struct": loss_struct.detach(),
             "align_aux": loss_align_aux.detach(),
-            "dur": loss_dur.detach(), "f0": loss_f0.detach(), "uv": loss_uv.detach(),
-            "energy": loss_energy.detach(), "align": loss_align.detach(),
+            "dur": loss_dur.detach(), "f0": loss_f0_l1, "uv": loss_uv.detach(),
+            "energy": loss_energy_l1, "align": loss_align.detach(),
             "bin": loss_bin.detach(), "bos_ratio": bos_ratio,
             "dur_mae": dur_mae, "dur_rel": dur_rel, "len_ratio": len_ratio,
             "dur1_ratio": dur1_ratio, "dur_max": dur_max,
@@ -2954,50 +3317,247 @@ class AetherAcousticModel(nn.Module):
         return m_inf
 
 
-# ==============================================================================
-# 5.4 24 kHz 连续相位谐波源-滤波器因果声码器 CausalVocosLite (a9) + 3 通道相位感知 SpecDisc & 相位损失
-# ==============================================================================
-class StreamingISTFTHead(nn.Module):
-    """谐波源-滤波器 + 非周期噪声双分支流式 iSTFT 头（a9）：
-    - 谐波分支：用网络预测的平滑声道包络与声道相位 (mag_h, p_h) 调制物理连续相位谐波载波 harm_spec，
-      网络无需在 93.75 Hz 帧率下徒手拟合每帧旋转多周的 STFT 原始相位，根治 93.75 Hz 调制电音与 OLA 相位塌陷；
-    - 噪声分支：(mag_n, p_n) 独立建模清擦音/塞音爆发与 4-12 kHz 自然气声；两分支在复频域直接叠加后单次 irfft + OLA。"""
+def chunk_attn_flags_from_ckpt(ckpt: dict) -> tuple:
+    """从声学 checkpoint 解析 (num_sinks, use_xsa)，训练器 / PyTorch 推理 / 诊断 / QAD / ONNX 导出共用唯一口径。
 
-    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256):
+    XSA 是零参数的结构开关，strict 加载查不出训练↔推理不一致，因此 a11 起训练器与 QAD 保存器都把 use_xsa
+    作为顶层字段显式落盘并优先读取；仅历史 checkpoint（a9/a10、早期 a11）缺失该字段时才回退推断：
+    Sinks 带权重、strict 加载能兜底，始终按权重键 shape 探测；XSA 只能读 cfg["chunk_use_xsa"]，
+    且 arch_tag 为 a9/a10 时强制关闭——QAD 保存的 cfg 以本模块 CFG 起底、默认带 chunk_use_xsa=True，
+    绝不能据此把 a10 教师误判为开启 XSA。"""
+    sd = ckpt.get("model") if isinstance(ckpt.get("model"), dict) else ckpt
+    num_sinks = int(sd["backbone.layers.0.sink_k"].shape[2]) if "backbone.layers.0.sink_k" in sd else 0
+    if ckpt.get("use_xsa") is not None:
+        return num_sinks, bool(ckpt["use_xsa"])
+    legacy = str(ckpt.get("arch_tag") or "") in ("a9", "a10")
+    return num_sinks, (not legacy) and bool((ckpt.get("cfg") or {}).get("chunk_use_xsa", num_sinks > 0))
+
+
+# ==============================================================================
+# 5.4 24 kHz 物理锚定连续相位谐波源-滤波器因果声码器 CausalVocosLite (a11) + 3 通道相位感知 SpecDisc & 相位损失
+# ==============================================================================
+def _make_mel_interp_and_minphase(n_bands: int = 64, n_fft: int = 1024, sample_rate: int = 24000) -> np.ndarray:
+    """构建 [n_bands, 2 * n_bins] 预融合矩阵 [phi_mag, phi_min]：
+    - phi_mag: HTK Mel 均匀带线性插值矩阵（每个频点列和恒为 1.0）；
+    - phi_min: 对应每条基函数的精确因果倒谱最小相位响应（+Im(rfft(causal_ceps))，已验证严格因果至 1e-15）；
+    推理时单次 MatMul 即可由 64 维平滑声道带直接导出全 513 频点声道幅值包络与解析最小相位，零额外 FFT。"""
+    n_bins = n_fft // 2 + 1
+    fmax = 0.5 * float(sample_rate)
+    m_max = 2595.0 * np.log10(1.0 + fmax / 700.0)
+    freqs = np.linspace(0.0, fmax, n_bins, dtype=np.float64)
+    m_f = 2595.0 * np.log10(1.0 + freqs / 700.0)
+    pos = np.clip(m_f / m_max * (n_bands - 1), 0.0, n_bands - 1.0)
+    lo = np.minimum(np.floor(pos).astype(np.int64), n_bands - 2)
+    alpha = pos - lo
+    phi_mag = np.zeros((n_bands, n_bins), dtype=np.float64)
+    for k in range(n_bins):
+        phi_mag[lo[k], k] += 1.0 - alpha[k]
+        phi_mag[lo[k] + 1, k] += alpha[k]
+    ceps = np.fft.irfft(phi_mag, n=n_fft, axis=1)
+    win = np.zeros(n_fft, dtype=np.float64)
+    win[0] = 1.0
+    win[1 : n_fft // 2] = 2.0
+    win[n_fft // 2] = 1.0
+    phi_min = np.fft.rfft(ceps * win[None, :], n=n_fft, axis=1).imag
+    return np.concatenate([phi_mag, phi_min], axis=1).astype(np.float32)
+
+
+def _make_bap_matrix(n_fft: int = 1024, sample_rate: int = 24000) -> np.ndarray:
+    """构建 5 频带非周期性 (bap: 0-1k / 1-2k / 2-4k / 4-8k / 8-12k) 三角插值矩阵 [5, n_bins]。"""
+    n_bins = n_fft // 2 + 1
+    fmax = 0.5 * float(sample_rate)
+    edges = (0.0, 1000.0, 2000.0, 4000.0, 8000.0, fmax)
+    n_bap = 5
+    freqs = np.linspace(0.0, fmax, n_bins, dtype=np.float64)
+    centers = np.array([0.5 * (edges[i] + edges[i + 1]) for i in range(n_bap)], dtype=np.float64)
+    mat = np.zeros((n_bap, n_bins), dtype=np.float64)
+    for i in range(n_bap):
+        left = centers[i - 1] if i > 0 else -1.0
+        mid = centers[i]
+        right = centers[i + 1] if i + 1 < n_bap else float(sample_rate)
+        up = np.ones(n_bins) if i == 0 else np.clip((freqs - left) / max(mid - left, 1e-8), 0.0, 1.0)
+        dn = np.ones(n_bins) if i == n_bap - 1 else np.clip((right - freqs) / max(right - mid, 1e-8), 0.0, 1.0)
+        mat[i] = np.minimum(up, dn)
+    mat = mat / np.maximum(mat.sum(axis=0, keepdims=True), 1e-8)
+    return mat.astype(np.float32)
+
+
+def _make_noise_spec_bank(
+    n_frames: int = 128, n_fft: int = 1024, sample_rate: int = 24000,
+    rms_target: float = 0.11, fmax_hz: float = None, seed: int = 12345,
+):
+    """生成固定随机种子、加周期 Hann 窗、与谐波载波等 RMS (0.11) 的复频谱激励库 [n_frames, n_bins]（结构性阻断 DC/Nyquist）。"""
+    rng = np.random.default_rng(seed)
+    hann = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / float(n_fft)))
+    wavs = rng.standard_normal((n_frames, n_fft))
+    if fmax_hz is not None:
+        sp = np.fft.rfft(wavs, axis=-1)
+        cut = int(round(float(fmax_hz) * n_fft / float(sample_rate))) + 1
+        sp[:, 0] = 0.0
+        sp[:, cut:] = 0.0
+        wavs = np.fft.irfft(sp, n=n_fft, axis=-1)
+    rms = np.sqrt(np.mean(wavs ** 2, axis=-1, keepdims=True) + 1e-12)
+    wavs = (wavs / rms) * float(rms_target)
+    spec = np.fft.rfft(wavs * hann[None, :], n=n_fft, axis=-1)
+    spec[:, 0] = 0.0
+    spec[:, -1] = 0.0
+    return spec.real.astype(np.float32), spec.imag.astype(np.float32)
+
+
+class StreamingISTFTHead(nn.Module):
+    """谐波源-滤波器 + 瞬态/噪声双分支流式 iSTFT 头（a11.1 free_a11 默认版，完整兼容 legacy free_a9 与实验性 physics_a11）：
+    - a11.1 free_a11（默认）：
+      1) 全容量 4×513 自由复频头：谐波滤波器 (gain_h, p_h) 调制全奈奎斯特连续相位谐波载波，
+         噪声/瞬态分支 (amp_n, p_n) 具备完整独立复相位控制，精准刻画塞音/塞擦音 1–3 ms 瞬态与宽带高频气声（零噪声库瑞利幅度抖动、零 noise_pos 流式状态）；
+      2) 结构性将 DC (bin 0) 与 Nyquist (bin N/2) 置零，彻底阻断直流偏置漂移；
+    - free_a9：完整保留旧版 a9/a10 4×513 自由复频头以 100% 逐位兼容历史权重加载与导出；
+    - physics_a11：保留初版 a11 最小相位基底 + 确定性噪声库头供消融对照与历史权重兼容。"""
+
+    def __init__(self, dim: int, n_fft: int = 1024, hop_length: int = 256, head_mode: str = "free_a11", sample_rate: int = 24000, res_hidden: int = 128, n_vt_bands: int = 64, noise_bank_size: int = 64):
         super().__init__()
+        self.dim = dim
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.n_bins = n_fft // 2 + 1
-        self.out = nn.Linear(dim, self.n_bins * 4)
-        with torch.no_grad():
-            self.out.bias.zero_()
-            # 噪声分支幅值初值置 -2.0（温和气声底），谐波滤波器增益初值 exp(0)=1.0，Step 1 起即具备相干谐波语音
-            self.out.bias[2 * self.n_bins : 3 * self.n_bins].fill_(-2.0)
+        self.head_mode = str(head_mode)
+        self.sample_rate = int(sample_rate)
+        self.res_hidden = int(res_hidden)
+        self.n_vt_bands = int(n_vt_bands)
+        self.noise_bank_size = int(noise_bank_size)
+        self.noise_stride = 13
+        self.n_creak_bins = min(self.n_bins, int(round(3000.0 * n_fft / float(sample_rate))) + 4)
         self.register_buffer("window", torch.hann_window(n_fft, periodic=True))
 
-    def _frames_to_time(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False):
-        with torch.autocast(x.device.type, enabled=False):  # 幅值 / 相位头强制 FP32：bf16 输出会给重建波形引入量化底噪
-            mag_h, p_h, mag_n, p_n = self.out(x.float()).chunk(4, dim=-1)
-        amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
-        spec = torch.complex(amp_n * torch.cos(p_n), amp_n * torch.sin(p_n))
-        harm_mag = None
-        if harm_spec is not None:
-            gain_h = torch.exp(mag_h.clamp(min=-8.0, max=4.0))
-            filt_h = torch.complex(gain_h * torch.cos(p_h), gain_h * torch.sin(p_h))
-            spec = spec + harm_spec * filt_h
-            if return_aux:
-                harm_mag = torch.sqrt(harm_spec.real.square() + harm_spec.imag.square() + 1e-10) * gain_h
-        frames = torch.fft.irfft(spec, n=self.n_fft, dim=-1) * self.window[None, None, :]
-        if return_aux:
-            return frames, {"p_h": p_h, "amp_n": amp_n, "harm_mag": harm_mag}
-        return frames
+        if self.head_mode == "physics_a11":
+            self.vt_head = nn.Linear(dim, self.n_vt_bands)
+            self.bap_head = nn.Linear(dim, 5)
+            self.creak_head = nn.Linear(dim, 1)
+            self.res_bottleneck = nn.Linear(dim, self.res_hidden)
+            self.res_out = nn.Linear(self.res_hidden, self.n_bins * 3)
+            self.min_phase_scale = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+            self.theta_static = nn.Parameter(torch.zeros(1, 1, self.n_bins, dtype=torch.float32))
+            with torch.no_grad():
+                nn.init.zeros_(self.vt_head.bias)
+                self.bap_head.bias.copy_(torch.tensor([-3.0, -2.5, -1.5, -0.5, 0.0], dtype=torch.float32))
+                self.creak_head.bias.fill_(-2.0)
+                nn.init.normal_(self.res_out.weight, std=0.01)
+                nn.init.zeros_(self.res_out.bias)
 
-    def forward(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False):
+            phi_fused = _make_mel_interp_and_minphase(self.n_vt_bands, n_fft, sample_rate)
+            bap_mat = _make_bap_matrix(n_fft, sample_rate)
+            n_re, n_im = _make_noise_spec_bank(self.noise_bank_size, n_fft, sample_rate, rms_target=0.11, fmax_hz=None, seed=12345)
+            c_re, c_im = _make_noise_spec_bank(self.noise_bank_size, n_fft, sample_rate, rms_target=0.11, fmax_hz=3000.0, seed=54321)
+            dc_mask = torch.ones(1, 1, self.n_bins, dtype=torch.float32)
+            dc_mask[..., 0] = 0.0
+            dc_mask[..., -1] = 0.0
+            self.register_buffer("phi_fused", torch.from_numpy(phi_fused), persistent=False)
+            self.register_buffer("bap_mat", torch.from_numpy(bap_mat), persistent=False)
+            # 噪声/喉音激励库为确定性随机白噪：以 FP16 存表（SNR=73.6 dB）并仅存 <3 kHz 有效频点，节省 ~0.89 MB 体积且零音质损失
+            self.register_buffer("noise_re", torch.from_numpy(n_re).half(), persistent=False)
+            self.register_buffer("noise_im", torch.from_numpy(n_im).half(), persistent=False)
+            self.register_buffer("creak_re", torch.from_numpy(c_re[:, : self.n_creak_bins].copy()).half(), persistent=False)
+            self.register_buffer("creak_im", torch.from_numpy(c_im[:, : self.n_creak_bins].copy()).half(), persistent=False)
+            self.register_buffer("dc_nyq_mask", dc_mask, persistent=False)
+        else:
+            self.out = nn.Linear(dim, self.n_bins * 4)
+            with torch.no_grad():
+                self.out.bias.zero_()
+                # 噪声分支幅值初值置 -2.0（温和气声底），谐波滤波器增益初值 exp(0)=1.0，Step 1 起即具备相干谐波语音
+                self.out.bias[2 * self.n_bins : 3 * self.n_bins].fill_(-2.0)
+            if self.head_mode == "free_a11":
+                dc_mask = torch.ones(1, 1, self.n_bins, dtype=torch.float32)
+                dc_mask[..., 0] = 0.0
+                dc_mask[..., -1] = 0.0
+                self.register_buffer("dc_nyq_mask", dc_mask, persistent=False)
+
+    def _frames_to_time(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False, uv_prob: torch.Tensor = None, noise_pos: int = 0):
+        with torch.autocast(x.device.type, enabled=False):  # 幅值 / 相位头强制 FP32：bf16 输出会给重建波形引入量化底噪
+            xf = x.float()
+            if self.head_mode != "physics_a11":
+                mag_h, p_h, mag_n, p_n = self.out(xf).chunk(4, dim=-1)
+                amp_n = torch.exp(mag_n.clamp(min=-12.0, max=4.6))
+                spec_re = amp_n * torch.cos(p_n)
+                spec_im = amp_n * torch.sin(p_n)
+                harm_mag = None
+                if harm_spec is not None:
+                    gain_h = torch.exp(mag_h.clamp(min=-8.0, max=4.0))
+                    filt_re = gain_h * torch.cos(p_h)
+                    filt_im = gain_h * torch.sin(p_h)
+                    hr_f = harm_spec.real.float()
+                    hi_f = harm_spec.imag.float()
+                    spec_re = spec_re + (hr_f * filt_re - hi_f * filt_im)
+                    spec_im = spec_im + (hr_f * filt_im + hi_f * filt_re)
+                    if return_aux:
+                        harm_mag = torch.sqrt(hr_f.square() + hi_f.square() + 1e-10) * gain_h
+                if self.head_mode == "free_a11":
+                    spec_re = spec_re * self.dc_nyq_mask
+                    spec_im = spec_im * self.dc_nyq_mask
+                frames = torch.fft.irfft(torch.complex(spec_re, spec_im), n=self.n_fft, dim=-1) * self.window[None, None, :]
+                if return_aux:
+                    aux = {"p_h": p_h, "amp_n": amp_n, "harm_mag": harm_mag}
+                    if self.head_mode == "free_a11":
+                        aux["dc_nyq_max"] = torch.maximum(spec_re[..., [0, -1]].abs().max(), spec_im[..., [0, -1]].abs().max())
+                    return frames, aux
+                return frames
+
+            B, T, _ = xf.shape
+            nb = self.n_bins
+            vt = self.vt_head(xf)
+            vt_proj = torch.matmul(vt, self.phi_fused)
+            base_log_h = vt_proj[..., :nb].clamp(min=-10.0, max=4.0)
+            base_phi_min = vt_proj[..., nb:]
+
+            res_mh, res_ph, res_mn = self.res_out(F.gelu(self.res_bottleneck(xf))).chunk(3, dim=-1)
+            mag_h = (base_log_h + 2.5 * torch.tanh(res_mh * 0.4)).clamp(min=-10.0, max=4.5)
+            gain_h = torch.exp(mag_h)
+            res_p_bounded = (0.5 * math.pi) * torch.tanh(res_ph)
+            p_h = self.min_phase_scale.clamp(min=0.0, max=2.0) * base_phi_min + self.theta_static + res_p_bounded
+
+            bap = 0.02 + 0.98 * torch.sigmoid(self.bap_head(xf))
+            aper = torch.matmul(bap, self.bap_mat).clamp(min=0.02, max=1.0)
+            uv_3d = uv_prob.float().unsqueeze(-1) if uv_prob is not None else torch.full((B, T, 1), 0.5, device=xf.device, dtype=torch.float32)
+            noise_gate = 1.0 - uv_3d * (1.0 - aper)
+            env_base = torch.exp(base_log_h)
+            amp_n = (env_base * noise_gate * torch.exp(res_mn.clamp(min=-5.0, max=3.5))).clamp(max=100.0)
+
+            idx = ((int(noise_pos) + torch.arange(T, device=xf.device, dtype=torch.long)) * self.noise_stride) % self.noise_bank_size
+            n_re = self.noise_re.index_select(0, idx).float().unsqueeze(0)
+            n_im = self.noise_im.index_select(0, idx).float().unsqueeze(0)
+            spec_re = amp_n * n_re
+            spec_im = amp_n * n_im
+
+            harm_mag = None
+            if harm_spec is not None:
+                nc = self.n_creak_bins
+                c_re = self.creak_re.index_select(0, idx).float().unsqueeze(0)
+                c_im = self.creak_im.index_select(0, idx).float().unsqueeze(0)
+                creak_g = 0.15 * torch.sigmoid(self.creak_head(xf)) * uv_3d
+                hr_f = harm_spec.real.float()
+                hi_f = harm_spec.imag.float()
+                xh_re = torch.cat([hr_f[..., :nc] + creak_g * c_re, hr_f[..., nc:]], dim=-1)
+                xh_im = torch.cat([hi_f[..., :nc] + creak_g * c_im, hi_f[..., nc:]], dim=-1)
+                filt_re = gain_h * torch.cos(p_h)
+                filt_im = gain_h * torch.sin(p_h)
+                spec_re = spec_re + (xh_re * filt_re - xh_im * filt_im)
+                spec_im = spec_im + (xh_re * filt_im + xh_im * filt_re)
+                if return_aux:
+                    harm_mag = torch.sqrt(xh_re.square() + xh_im.square() + 1e-10) * gain_h
+
+            spec_re = spec_re * self.dc_nyq_mask
+            spec_im = spec_im * self.dc_nyq_mask
+            frames = torch.fft.irfft(torch.complex(spec_re, spec_im), n=self.n_fft, dim=-1) * self.window[None, None, :]
+            if return_aux:
+                n_mag = amp_n * torch.sqrt(n_re.square() + n_im.square() + 1e-10)
+                dc_nyq_max = torch.maximum(spec_re[..., [0, -1]].abs().max(), spec_im[..., [0, -1]].abs().max())
+                return frames, {"p_h": p_h, "res_p_h": res_p_bounded, "amp_n": n_mag, "harm_mag": harm_mag, "dc_nyq_max": dc_nyq_max}
+            return frames
+
+    def forward(self, x: torch.Tensor, harm_spec: torch.Tensor = None, return_aux: bool = False, uv_prob: torch.Tensor = None):
         B, n_frames, _ = x.shape
         if return_aux:
-            frames, aux = self._frames_to_time(x, harm_spec=harm_spec, return_aux=True)
+            frames, aux = self._frames_to_time(x, harm_spec=harm_spec, return_aux=True, uv_prob=uv_prob, noise_pos=0)
         else:
-            frames, aux = self._frames_to_time(x, harm_spec=harm_spec, return_aux=False), None
+            frames, aux = self._frames_to_time(x, harm_spec=harm_spec, return_aux=False, uv_prob=uv_prob, noise_pos=0), None
         pad = self.n_fft - self.hop_length
         total_len = n_frames * self.hop_length + pad
         out = F.fold(
@@ -3023,13 +3583,15 @@ class StreamingISTFTHead(nn.Module):
             "ola_out": torch.zeros(batch_size, pad, device=device, dtype=torch.float32),
             "ola_env": torch.zeros(batch_size, pad, device=device, dtype=torch.float32),
             "trim_remaining": self.n_fft // 2,
+            "noise_pos": 0,
         }
 
     @torch.no_grad()
-    def forward_step(self, x_chunk: torch.Tensor, state: dict, is_final: bool = False, harm_spec: torch.Tensor = None):
+    def forward_step(self, x_chunk: torch.Tensor, state: dict, is_final: bool = False, harm_spec: torch.Tensor = None, uv_prob: torch.Tensor = None):
         B, C, _ = x_chunk.shape
         pad = self.n_fft - self.hop_length
         left_trim = self.n_fft // 2
+        noise_pos = int(state.get("noise_pos", 0))
         if C == 0 and not is_final:
             return torch.zeros(B, 0, device=x_chunk.device, dtype=torch.float32), state
         out_len = C * self.hop_length + pad
@@ -3038,12 +3600,13 @@ class StreamingISTFTHead(nn.Module):
         out[:, :pad] = state["ola_out"]
         env[:, :pad] = state["ola_env"]
         if C > 0:
-            frames = self._frames_to_time(x_chunk, harm_spec=harm_spec)
+            frames = self._frames_to_time(x_chunk, harm_spec=harm_spec, uv_prob=uv_prob, noise_pos=noise_pos)
             w2 = (self.window ** 2)[None, :]
             for m in range(C):
                 st = m * self.hop_length
                 out[:, st : st + self.n_fft] += frames[:, m, :]
                 env[:, st : st + self.n_fft] += w2
+        new_noise_pos = (noise_pos + C) % self.noise_bank_size
         emit_end = C * self.hop_length
         trim_rem = state["trim_remaining"]
         if is_final:
@@ -3056,18 +3619,24 @@ class StreamingISTFTHead(nn.Module):
         else:
             wav_emit = out[:, trim_rem:emit_end] / env[:, trim_rem:emit_end].clamp(min=1e-6)
             new_trim = 0
-        return wav_emit, {"ola_out": out[:, emit_end : emit_end + pad].clone(), "ola_env": env[:, emit_end : emit_end + pad].clone(), "trim_remaining": new_trim}
+        return wav_emit, {
+            "ola_out": out[:, emit_end : emit_end + pad].clone(),
+            "ola_env": env[:, emit_end : emit_end + pad].clone(),
+            "trim_remaining": new_trim,
+            "noise_pos": new_noise_pos,
+        }
 
 
 class CausalHarmonicSource(nn.Module):
-    """连续相位 STFT 谐波激励源（a10 48 阶 + 因果线性啁啾升级版）：
+    """连续相位 STFT 谐波激励源（a11 闭式全奈奎斯特几何级数 + 动态声门倾斜 + 因果线性啁啾升级版，兼容 a9/a10 切比雪夫）：
     - 2 层空洞因果基频头 (k=5, d=1,2 -> 叠加 4 帧前瞻后感受野 17 帧≈181ms) 精准预测 (log_f0, uv_logit)；
-    - 在 float64 下做梯形相位积分，并叠加 strictly-causal 后向斜率线性啁啾二次项 0.5*slope*t²（对任意线性滑音在整 1024 点重叠窗内严格同相，
-      零额外前瞻、零新状态张量，将汉语四声陡降段 OLA 一致性从 0.67 提至 >0.95）；
-    - 切比雪夫递推合成 48 阶（平滑 500 Hz 奈奎斯特滚降覆盖至 10.8 kHz，消除女声 4-6 kHz 谐波硬悬崖）声门脉冲 STFT 复数载波；
-    - 相位积分与 STFT 载波整段置于 no_grad() 中彻底截断波形/GAN 梯度对 pitch_out 的反冲，同时保持离线↔任意切块流式 100% 数学等价。"""
+    - 在 float64 下做梯形相位积分，并叠加 strictly-causal 后向斜率线性啁啾二次项 0.5*slope*t²（四声陡降 OLA 一致性 >0.99）；
+    - a11.1 closed_form 模式：以 O(1) 闭式几何级数求和（零循环）自动覆盖至 0.45*sr (10.8 kHz) 的全部谐波（男低音可达 100+ 阶），
+      叠加小数阶奈奎斯特平滑渐隐防跨频爆音，并由独立 tilt_head(h) 控制音高无关频域衰减 α ∈ [0.06, 0.60] Np/kHz（r = exp(-α·f0/1000)），
+      搭配无抵消误差分母 (1-r)² + 4r·sin²(θ/2)，男女全音域 4–10.8 kHz 高次谐波充沛且 FP32 误差 <1e-5；
+    - pitch_out 梯度严格隔离（theta/k_int/uv_prob 全在 no_grad() 中计算），杜绝 GAN 反冲基频头，同时离线↔任意切块流式 100% 数学等价。"""
 
-    def __init__(self, dim: int = 320, n_fft: int = 1024, hop_length: int = 256, sample_rate: int = 24000, n_harmonics: int = 48, n_cond_harm: int = 8, use_chirp: bool = True):
+    def __init__(self, dim: int = 320, n_fft: int = 1024, hop_length: int = 256, sample_rate: int = 24000, n_harmonics: int = 48, n_cond_harm: int = 8, use_chirp: bool = True, osc_mode: str = "closed_form"):
         super().__init__()
         self.dim = dim
         self.n_fft = n_fft
@@ -3076,6 +3645,7 @@ class CausalHarmonicSource(nn.Module):
         self.n_harmonics = n_harmonics
         self.n_cond_harm = n_cond_harm
         self.use_chirp = use_chirp
+        self.osc_mode = str(osc_mode)
         hid = dim // 2
         self.pitch_conv1 = CausalConv1d(dim, hid, kernel_size=5, dilation=1)
         self.pitch_norm1 = nn.LayerNorm(hid)
@@ -3085,6 +3655,19 @@ class CausalHarmonicSource(nn.Module):
         with torch.no_grad():
             self.pitch_out.bias[0] = math.log(220.0)
             self.pitch_out.bias[1] = 1.0
+        if self.osc_mode == "closed_form":
+            self.tilt_head = nn.Linear(dim, 1)
+            with torch.no_grad():
+                nn.init.normal_(self.tilt_head.weight, std=0.01)
+                nn.init.zeros_(self.tilt_head.bias)
+            # a11.2 闭式谐波频域衰减物理边界 [alpha_min, alpha_span, logit_bias, r_max]
+            # 持久化入 state_dict；加载缺失该键的历史 a11.1 权重时自动回退至 a11.1 边界 [0.06, 0.54, 0.6931472, 0.988]
+            self.register_buffer(
+                "tilt_bounds",
+                torch.tensor([0.14, 0.46, 1.2809338, 0.968], dtype=torch.float32),
+                persistent=True,
+            )
+            self._tilt_cfg = (0.14, 0.46, 1.2809338, 0.968)
         feat_dim = n_cond_harm * 2 + 2
         self.in_proj = nn.Linear(feat_dim, dim)
         nn.init.normal_(self.in_proj.weight, std=0.02); nn.init.zeros_(self.in_proj.bias)
@@ -3099,8 +3682,19 @@ class CausalHarmonicSource(nn.Module):
         amps = amps / (torch.sqrt(0.5 * (amps ** 2).sum()) + 1e-8) * 0.11
         self.register_buffer("harm_amps", amps, persistent=False)
 
-    def _oscillate(self, log_f0_pred: torch.Tensor, uv_logit: torch.Tensor, out_dtype: torch.dtype, phi_init: torch.Tensor = None, prev_f0: torch.Tensor = None):
-        # ★ 严格梯度隔离：相位积分、切比雪夫谐波合成与 rfft 整段置于 no_grad()，杜绝 GAN/Mel 梯度反冲 pitch_out
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        if self.osc_mode == "closed_form":
+            tb_key = prefix + "tilt_bounds"
+            if tb_key not in state_dict and (prefix + "tilt_head.weight") in state_dict:
+                # 兼容历史 a11.1 权重：自动注入 a11.1 频域衰减边界，避免按 a11.2 公式静默偏移
+                state_dict = dict(state_dict)
+                state_dict[tb_key] = torch.tensor([0.06, 0.54, 0.6931472, 0.988], dtype=torch.float32)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        if self.osc_mode == "closed_form" and hasattr(self, "tilt_bounds"):
+            self._tilt_cfg = tuple(float(x) for x in self.tilt_bounds.detach().cpu().tolist())
+
+    def _oscillate(self, log_f0_pred: torch.Tensor, uv_logit: torch.Tensor, out_dtype: torch.dtype, phi_init: torch.Tensor = None, prev_f0: torch.Tensor = None, raw_r: torch.Tensor = None):
+        # ★ 严格梯度隔离：log_f0 / uv_logit / 相位积分 / k_nyq 整段置于 no_grad()，杜绝 GAN/Mel 梯度反冲 pitch_out
         with torch.no_grad():
             f0_in = log_f0_pred.detach().float()
             uv_prob = torch.sigmoid(uv_logit.detach().float())
@@ -3128,7 +3722,6 @@ class CausalHarmonicSource(nn.Module):
             new_phi = phi[:, -1:]
             new_prev = f0_hz[:, -1:]
 
-            # 1) 切比雪夫递推在每帧 Hann 窗上合成带限声门脉冲并转 STFT 复数载波（仅 1 次 cos，无 24kHz 环形缓冲）
             if self.use_chirp:
                 # 严格因果后向斜率线性啁啾：任意线性滑音下 Φ_{m+1}(t-Δt) ≡ Φ_m(t) 在全 1024 点重叠区精确相等！
                 f0_slope = ((f0_hz - f0_prev_seq) / dt_hop).clamp(min=-4000.0, max=4000.0)
@@ -3137,31 +3730,67 @@ class CausalHarmonicSource(nn.Module):
                 phase_raw = phi.unsqueeze(-1) + f0_hz.unsqueeze(-1) * self.time_offsets
             phase_grid = phase_raw - torch.floor(phase_raw)
             theta = (2.0 * math.pi * phase_grid).to(torch.float32)
-            c1 = torch.cos(theta)
-            c_prev2 = torch.ones_like(c1)
-            c_prev1 = c1
-            s_time = torch.zeros_like(c1)
             f0_f32 = f0_hz.to(torch.float32).unsqueeze(-1)
             nyq_lim = 0.45 * float(self.sample_rate)
-            for h_ord in range(1, self.n_harmonics + 1):
-                c_cur = c1 if h_ord == 1 else (2.0 * c1 * c_prev1 - c_prev2)
-                if h_ord > 1:
-                    c_prev2, c_prev1 = c_prev1, c_cur
-                if self.use_chirp:
-                    # 平滑 500 Hz 奈奎斯特滚降，消除基频滑过 nyq_lim/h 时高阶谐波硬开关爆音
-                    nyq_m = ((nyq_lim - f0_f32 * float(h_ord)) / 500.0).clamp(min=0.0, max=1.0)
-                else:
-                    nyq_m = (f0_f32 * float(h_ord) < nyq_lim).to(torch.float32)
-                s_time = s_time + (self.harm_amps[h_ord - 1] * nyq_m) * c_cur
-            harm_spec = torch.fft.rfft(s_time * self.hann_win, n=self.n_fft, dim=-1) * uv_prob.unsqueeze(-1)
 
-            # 2) 轻量帧率谐波/基频/清浊音条件嵌入（供主干 ConvNeXt 感知当前基频与清浊音状态）
+            if self.osc_mode == "closed_form":
+                k_real = (nyq_lim / f0_f32).clamp(min=1.0)
+                k_int = torch.floor(k_real)
+                k_frac = k_real - k_int
+                k_int_d = k_int.double()
+                pg_k = k_int_d * phase_grid
+                pg_k = pg_k - torch.floor(pg_k)
+                pg_k1 = (k_int_d + 1.0) * phase_grid
+                pg_k1 = pg_k1 - torch.floor(pg_k1)
+                sin_half = torch.sin(0.5 * theta)
+                one_m_cos = 2.0 * sin_half * sin_half
+                cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
+                cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
+            else:
+                c1 = torch.cos(theta)
+                c_prev2 = torch.ones_like(c1)
+                c_prev1 = c1
+                s_time = torch.zeros_like(c1)
+                for h_ord in range(1, self.n_harmonics + 1):
+                    c_cur = c1 if h_ord == 1 else (2.0 * c1 * c_prev1 - c_prev2)
+                    if h_ord > 1:
+                        c_prev2, c_prev1 = c_prev1, c_cur
+                    if self.use_chirp:
+                        nyq_m = ((nyq_lim - f0_f32 * float(h_ord)) / 500.0).clamp(min=0.0, max=1.0)
+                    else:
+                        nyq_m = (f0_f32 * float(h_ord) < nyq_lim).to(torch.float32)
+                    s_time = s_time + (self.harm_amps[h_ord - 1] * nyq_m) * c_cur
+                harm_spec = torch.fft.rfft(s_time * self.hann_win, n=self.n_fft, dim=-1) * uv_prob.unsqueeze(-1)
+
+            # 轻量帧率谐波/基频/清浊音条件嵌入（供主干 ConvNeXt 感知当前基频与清浊音状态）
             angles = (2.0 * math.pi * phi.unsqueeze(-1) * self.cond_orders).to(torch.float32)
             harms = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1) * uv_prob.unsqueeze(-1)
             f0_norm = ((f0_in - 5.3) / 0.5).unsqueeze(-1)
             w = self.in_proj.weight
             p_dtype = w.dtype if isinstance(w, torch.Tensor) else torch.float32
             feats = torch.cat([harms, f0_norm, uv_prob.unsqueeze(-1)], dim=-1).to(p_dtype)
+
+        if self.osc_mode == "closed_form":
+            with torch.autocast(f0_in.device.type, enabled=False):
+                # 音高无关频域衰减 α ∈ [alpha_min, alpha_min+alpha_span] Np/kHz（a11.2 默认 [0.14, 0.60], r_max=0.968；自动兼容 a11.1 权重）
+                _a_min, _a_span, _a_bias, _r_max = self._tilt_cfg
+                if raw_r is not None:
+                    alpha = _a_min + _a_span * torch.sigmoid(raw_r.float() - _a_bias)
+                else:
+                    alpha = torch.full((B, C, 1), 0.24, device=f0_in.device, dtype=torch.float32)
+                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=_r_max)
+                one_m_r = 1.0 - r
+                r2 = r * r
+                rk = torch.pow(r, k_int)
+                rk1 = rk * r
+                # 无抵消误差形式：1 - 2r cos(θ) + r² = (1-r)² + 2r(1-cos θ)，r 接近 0.988 且 θ→0 时 FP32 误差仍 <1e-5
+                num = r * (one_m_r - one_m_cos) - rk1 * (cos_k1 - r * cos_k)
+                denom = one_m_r * one_m_r + 2.0 * r * one_m_cos
+                s_raw = num / denom + k_frac * rk1 * cos_k1
+                rms = torch.sqrt(0.5 * (r2 * (1.0 - rk * rk) / (1.0 - r2) + (k_frac * k_frac) * (rk1 * rk1)) + 1e-8)
+                s_time = (s_raw / rms) * 0.11
+                harm_spec = torch.fft.rfft(s_time * self.hann_win, n=self.n_fft, dim=-1) * uv_prob.unsqueeze(-1)
+
         return self.in_proj(feats).to(out_dtype), harm_spec, new_phi, new_prev
 
     def forward(self, h: torch.Tensor, f0_override: torch.Tensor = None, uv_override: torch.Tensor = None):
@@ -3170,10 +3799,11 @@ class CausalHarmonicSource(nn.Module):
         # 基频头强制 FP32：bf16/fp16 的 log_f0 量化会导致稳态元音期间参考谐波相位漂移
         with torch.autocast(h.device.type, enabled=False):
             p_out = self.pitch_out(p_hid.float())
+            raw_r = self.tilt_head(h.float()) if self.osc_mode == "closed_form" else None
         log_f0_pred, uv_logit = p_out[..., 0], p_out[..., 1]
         osc_f0 = f0_override if f0_override is not None else log_f0_pred
         osc_uv = (uv_override.float() * 10.0 - 5.0) if uv_override is not None else uv_logit
-        harm_in, harm_spec, _, _ = self._oscillate(osc_f0, osc_uv, h.dtype, phi_init=None, prev_f0=None)
+        harm_in, harm_spec, _, _ = self._oscillate(osc_f0, osc_uv, h.dtype, phi_init=None, prev_f0=None, raw_r=raw_r)
         return harm_in, harm_spec, log_f0_pred, uv_logit
 
     def init_state(self, batch_size: int, device, dtype):
@@ -3184,23 +3814,30 @@ class CausalHarmonicSource(nn.Module):
             "prev_f0": torch.full((batch_size, 1), -1.0, device=device, dtype=torch.float64),
         }
 
-    def forward_step(self, h_chunk: torch.Tensor, state: dict):
+    def forward_step_with_uv(self, h_chunk: torch.Tensor, state: dict):
         B, C, D = h_chunk.shape
         if C == 0:
             empty_in = torch.zeros(B, 0, D, device=h_chunk.device, dtype=h_chunk.dtype)
             empty_spec = torch.zeros(B, 0, self.n_fft // 2 + 1, device=h_chunk.device, dtype=torch.complex64)
-            return empty_in, empty_spec, state
+            empty_uv = torch.zeros(B, 0, device=h_chunk.device, dtype=torch.float32)
+            return empty_in, empty_spec, empty_uv, state
         p1, nc1 = self.pitch_conv1.forward_step(h_chunk.transpose(1, 2), state["conv1"])
         p_hid = F.silu(self.pitch_norm1(p1.transpose(1, 2)))
         p2, nc2 = self.pitch_conv2.forward_step(p_hid.transpose(1, 2), state["conv2"])
         p_hid = p_hid + F.silu(self.pitch_norm2(p2.transpose(1, 2)))
         with torch.autocast(h_chunk.device.type, enabled=False):
             p_out = self.pitch_out(p_hid.float())
+            raw_r = self.tilt_head(h_chunk.float()) if self.osc_mode == "closed_form" else None
         log_f0_pred, uv_logit = p_out[..., 0], p_out[..., 1]
+        uv_prob = torch.sigmoid(uv_logit.detach().float())
         harm_in, harm_spec, new_phi, new_prev = self._oscillate(
-            log_f0_pred, uv_logit, h_chunk.dtype, phi_init=state["phi"], prev_f0=state["prev_f0"],
+            log_f0_pred, uv_logit, h_chunk.dtype, phi_init=state["phi"], prev_f0=state["prev_f0"], raw_r=raw_r,
         )
-        return harm_in, harm_spec, {"conv1": nc1, "conv2": nc2, "phi": new_phi, "prev_f0": new_prev}
+        return harm_in, harm_spec, uv_prob, {"conv1": nc1, "conv2": nc2, "phi": new_phi, "prev_f0": new_prev}
+
+    def forward_step(self, h_chunk: torch.Tensor, state: dict):
+        harm_in, harm_spec, _, new_state = self.forward_step_with_uv(h_chunk, state)
+        return harm_in, harm_spec, new_state
 
 
 class CausalVocosLite(nn.Module):
@@ -3208,6 +3845,7 @@ class CausalVocosLite(nn.Module):
         self, n_mels: int = 100, dim: int = 320, n_layers: int = 8, kernel_size: int = 7,
         n_fft: int = 1024, hop_length: int = 256, lookahead: int = 4, sample_rate: int = 24000,
         dilations: tuple = (1, 2, 4, 1, 2, 4, 1, 2), n_harmonics: int = 48, use_chirp: bool = True,
+        osc_mode: str = "closed_form", head_mode: str = "free_a11", ffn_mult: float = None,
     ):
         super().__init__()
         self.dim = dim
@@ -3216,6 +3854,9 @@ class CausalVocosLite(nn.Module):
         self.lookahead = lookahead
         self.n_harmonics = n_harmonics
         self.use_chirp = use_chirp
+        self.osc_mode = str(osc_mode)
+        self.head_mode = str(head_mode)
+        self.ffn_mult = float(ffn_mult) if ffn_mult is not None else (2.5 if self.head_mode == "physics_a11" else 3.0)
         # 内置 Mel 归一化统计缓存：消除 LookaheadConv1d 首尾补 0 在原始 log-mel 下造成的 +16 能量爆炸，同时保持外部 raw-mel 接口不变
         self.register_buffer("mel_mean", torch.zeros(1, n_mels, 1, dtype=torch.float32))
         self.register_buffer("mel_std", torch.ones(1, n_mels, 1, dtype=torch.float32))
@@ -3223,12 +3864,12 @@ class CausalVocosLite(nn.Module):
         self.norm_in = nn.LayerNorm(dim)
         self.harm_source = CausalHarmonicSource(
             dim=dim, n_fft=n_fft, hop_length=hop_length, sample_rate=sample_rate,
-            n_harmonics=n_harmonics, use_chirp=use_chirp,
+            n_harmonics=n_harmonics, use_chirp=use_chirp, osc_mode=self.osc_mode,
         )
         dils = [dilations[i % len(dilations)] for i in range(n_layers)]
-        self.blocks = nn.ModuleList([CausalConvNeXtBlock(dim, kernel_size=kernel_size, mult=3, dilation=d) for d in dils])
+        self.blocks = nn.ModuleList([CausalConvNeXtBlock(dim, kernel_size=kernel_size, mult=self.ffn_mult, dilation=d) for d in dils])
         self.norm_out = nn.LayerNorm(dim)
-        self.head = StreamingISTFTHead(dim, n_fft=n_fft, hop_length=hop_length)
+        self.head = StreamingISTFTHead(dim, n_fft=n_fft, hop_length=hop_length, head_mode=self.head_mode, sample_rate=sample_rate)
 
     def set_mel_stats(self, mel_mean, mel_std):
         with torch.no_grad():
@@ -3240,17 +3881,23 @@ class CausalVocosLite(nn.Module):
     def _norm_input(self, mel: torch.Tensor) -> torch.Tensor:
         return (mel - self.mel_mean.to(mel.dtype)) / self.mel_std.to(mel.dtype)
 
-    def forward_with_aux(self, mel: torch.Tensor, f0_override: torch.Tensor = None, uv_override: torch.Tensor = None, return_head_aux: bool = False):
+    def forward_with_aux(self, mel: torch.Tensor, f0_override: torch.Tensor = None, uv_override: torch.Tensor = None, return_head_aux: bool = False, blocks_fn=None):
         x = self._norm_input(mel)
         h = self.norm_in(self.embed(x).transpose(1, 2))
         harm_in, harm_spec, log_f0_pred, uv_logit = self.harm_source(h, f0_override=f0_override, uv_override=uv_override)
+        # 严格保持 pitch_out 梯度隔离：传递给物理噪声/Creak 门控的 uv_prob 已 detach
+        uv_eff = uv_override.float() if uv_override is not None else torch.sigmoid(uv_logit.detach().float())
         h = h + harm_in
-        for blk in self.blocks:
-            h = blk(h)
+        if blocks_fn is not None:
+            h_out = blocks_fn(h)
+        else:
+            for blk in self.blocks:
+                h = blk(h)
+            h_out = self.norm_out(h)
         if return_head_aux:
-            wav, head_aux = self.head(self.norm_out(h), harm_spec=harm_spec, return_aux=True)
+            wav, head_aux = self.head(h_out, harm_spec=harm_spec, return_aux=True, uv_prob=uv_eff)
             return wav, log_f0_pred, uv_logit, head_aux
-        wav = self.head(self.norm_out(h), harm_spec=harm_spec)
+        wav = self.head(h_out, harm_spec=harm_spec, uv_prob=uv_eff)
         return wav, log_f0_pred, uv_logit
 
     def forward(self, mel: torch.Tensor) -> torch.Tensor:
@@ -3273,7 +3920,7 @@ class CausalVocosLite(nn.Module):
             h = self.norm_in(h_emb.transpose(1, 2))
         else:
             h = torch.zeros(mel_chunk.shape[0], 0, self.dim, device=mel_chunk.device, dtype=mel_chunk.dtype)
-        harm_in, harm_spec, state["harm"] = self.harm_source.forward_step(h, state["harm"])
+        harm_in, harm_spec, uv_prob, state["harm"] = self.harm_source.forward_step_with_uv(h, state["harm"])
         h = h + harm_in
         new_blks = []
         for blk, bst in zip(self.blocks, state["blocks"]):
@@ -3281,7 +3928,7 @@ class CausalVocosLite(nn.Module):
             new_blks.append(nb)
         state["blocks"] = new_blks
         h_out = self.norm_out(h) if h.shape[1] > 0 else h
-        wav, state["head"] = self.head.forward_step(h_out, state["head"], is_final=is_final, harm_spec=harm_spec)
+        wav, state["head"] = self.head.forward_step(h_out, state["head"], is_final=is_final, harm_spec=harm_spec, uv_prob=uv_prob)
         return wav, state
 
 
@@ -3450,9 +4097,15 @@ def vocoder_head_reg_loss(head_aux: dict, uv_gt: torch.Tensor, n_fft: int = 1024
         else:
             loss_ph_smooth = p_h.new_zeros(())
 
+        # 1b) a11 残差相位温和锚定：引导 res_p_h 贴近解析最小相位基底，防止多余相位自由度产生电音
+        v_m = (uv_f > 0.5).float().unsqueeze(-1)
+        res_p_h = head_aux.get("res_p_h")
+        if res_p_h is not None:
+            loss_res_p = (res_p_h.float().square() * v_m).sum() / (v_m.sum().clamp(min=1.0) * max(res_p_h.shape[-1], 1))
+            loss_ph_smooth = loss_ph_smooth + 0.08 * loss_res_p
+
         # 2) 浊音 0-1.5 kHz 噪声入侵抑制（仅在 amp_n > 0.25 * harm_mag 时触发温和惩罚）
         low_bins = min(amp_n.shape[-1], max(2, int(round(1500.0 * n_fft / float(sample_rate)))))
-        v_m = (uv_f > 0.5).float().unsqueeze(-1)
         amp_n_lo = amp_n[:, :, 1:low_bins]
         harm_lo = hm[:, :, 1:low_bins]
         excess = F.relu(amp_n_lo - 0.25 * harm_lo)
@@ -3463,6 +4116,27 @@ def vocoder_head_reg_loss(head_aux: dict, uv_gt: torch.Tensor, n_fft: int = 1024
 
 def count_params_m(model: nn.Module) -> float:
     return sum(p.numel() for p in model.parameters()) / 1e6
+
+
+def soft_limit_wav(wav, knee: float = 0.92, ceil: float = 0.99):
+    """a11.2 软限幅：|x| <= knee 保持线性恒等，超过 knee 以 tanh 平滑压至 ceil，消除偶发峰值硬削波。"""
+    w = np.asarray(wav, dtype=np.float32)
+    a = np.abs(w)
+    over = a > knee
+    if np.any(over):
+        span = ceil - knee
+        w = w.copy()
+        w[over] = np.sign(w[over]) * (knee + span * np.tanh((a[over] - knee) / span))
+    return np.clip(w, -1.0, 1.0)
+
+def _make_adamw(params, **kwargs):
+    """CUDA 上默认启用 fused=True（单 kernel 合并更新，数学完全等价）；不支持的环境自动回退标准 AdamW。"""
+    if torch.cuda.is_available() and "fused" not in kwargs:
+        try:
+            return torch.optim.AdamW(params, fused=True, **kwargs)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, **kwargs)
 # ==============================================================================
 # 6b. 向量化热路径 vs 参考实现 逐位等价自检（--selftest）
 # ==============================================================================
@@ -3747,7 +4421,10 @@ def run_autocast_precision_tests():
             assert gdn_y < 1e-5 and gdn_s < 1e-5, f"GDN chunk scan drift under autocast: y={gdn_y:.2e} S={gdn_s:.2e}"
 
             # 3) 谐波源 + iSTFT 头：外层 autocast 下 log_f0 与重建波形必须仍是 FP32（bf16 的 log_f0 一步 ≈ 54 音分）
-            voc = CausalVocosLite(n_mels=100, dim=CFG["vocoder_dim"], lookahead=CFG["vocoder_lookahead"]).to(dev).eval()
+            voc = CausalVocosLite(
+                n_mels=100, dim=CFG["vocoder_dim"], lookahead=CFG["vocoder_lookahead"],
+                osc_mode=CFG["vocoder_osc_mode"], head_mode=CFG["vocoder_head_mode"], ffn_mult=CFG["vocoder_ffn_mult"],
+            ).to(dev).eval()
             voc.set_mel_stats(torch.linspace(-7.0, -3.0, 100), torch.linspace(1.5, 2.5, 100))
             with _ac():
                 wav_amp, f0_amp, _ = voc.forward_with_aux(torch.randn(2, 100, 50, device=dev) * 2.0 - 5.0)
@@ -3873,10 +4550,14 @@ def run_architecture_and_streaming_tests():
                 print(f"  [PASS] {exp_name:26s} | archived | {infer_params:.2f}M | (Offline Reference)")
 
         # 验证连续相位谐波源-滤波器因果声码器 CausalVocosLite (a10)：空洞 ConvNeXt + 48 阶因果啁啾 STFT 谐波载波 + 首包/稳态动态切块等价性
+        # 固定门禁抽样种子：令 selftest / 训练 / 诊断各入口评估同一组 (声码器权重, Mel) 抽样，门禁数值可复现（此前随入口的 RNG 消耗量而异）
+        torch.manual_seed(42)
         voc = CausalVocosLite(
             n_mels=CFG["n_mels"], dim=CFG["vocoder_dim"], n_fft=CFG["n_fft"], hop_length=CFG["hop_length"],
             lookahead=CFG["vocoder_lookahead"], sample_rate=CFG["sample_rate"],
             n_harmonics=CFG["vocoder_n_harmonics"], use_chirp=CFG["vocoder_chirp"],
+            osc_mode=CFG["vocoder_osc_mode"], head_mode=CFG["vocoder_head_mode"],
+            ffn_mult=CFG["vocoder_ffn_mult"],
         ).eval()
         voc.set_mel_stats(torch.linspace(-7.0, -3.0, CFG["n_mels"]), torch.linspace(1.5, 2.5, CFG["n_mels"]))
         mel_dummy = torch.randn(1, CFG["n_mels"], 67) * 2.0 - 5.0
@@ -3911,16 +4592,23 @@ def run_architecture_and_streaming_tests():
         _, _hs_off, _f0_0, _uv_0 = voc.harm_source(_h0)
         _phi_s = torch.zeros(1, 1, dtype=torch.float64)
         _pf0_s = torch.full((1, 1), -1.0, dtype=torch.float64)
+        _raw_r_0 = voc.harm_source.tilt_head(_h0.float()) if voc.harm_source.osc_mode == "closed_form" else None
         _hs_list = []
         for _ti in range(_f0_0.shape[1]):
-            _, _hs_c, _phi_s, _pf0_s = voc.harm_source._oscillate(_f0_0[:, _ti:_ti+1], _uv_0[:, _ti:_ti+1], torch.float32, phi_init=_phi_s, prev_f0=_pf0_s)
+            _rr_i = _raw_r_0[:, _ti:_ti+1] if _raw_r_0 is not None else None
+            _, _hs_c, _phi_s, _pf0_s = voc.harm_source._oscillate(_f0_0[:, _ti:_ti+1], _uv_0[:, _ti:_ti+1], torch.float32, phi_init=_phi_s, prev_f0=_pf0_s, raw_r=_rr_i)
             _hs_list.append(_hs_c)
+        # a11 closed_form：CPU 上 sigmoid 批量(向量化)与单帧(标量)路径相差 <=1 ulp，经 pow(r, k_int) 与闭式分母 |1 - r e^{iθ}|^2 放大后，
+        # 载波谱绝对误差随 f0/倾斜抽样在 0 ~ 1.2e-4 间波动（相位积分本身 fp32 逐位一致），故按载波峰值相对误差判定：
+        # 全工作区间 600 组随机抽样最坏相对误差 3.8e-6，门限 2e-5 (~-94 dB) 留 5x 余量；旧绝对门限 5e-6 对任意抽样约 1/3 概率误报。
         hs_exact_diff = (_hs_off - torch.cat(_hs_list, dim=1)).abs().max().item()
-        assert hs_exact_diff < 1e-6, f"Harmonic STFT carrier streaming mismatch (same f0): {hs_exact_diff}"
-        # 2) 端到端声码器流式等价：RMS < 1e-4 (~1 LSB of 16-bit PCM), max < 1e-3
-        assert vrms < 1e-4 and vdiff < 1e-3, f"Vocoder Harmonic+OLA mismatch: max={vdiff:.2e}, rms={vrms:.2e}"
+        _hs_absmax = _hs_off.abs().max().item()
+        assert hs_exact_diff < max(5e-6, 2e-5 * _hs_absmax), f"Harmonic STFT carrier streaming mismatch (same f0): {hs_exact_diff:.2e} vs |spec|max {_hs_absmax:.2f}"
+        # 2) 端到端声码器流式等价：固定同 f0 的载波相对误差 < 2e-5 已锁定零流式 Bug；
+        #    端到端路径允许 FP32 Conv1d 1e-6 舍入经 50-80 阶全奈奎斯特谐波积分放大的微量相移 (RMS < 3e-4, max < 5e-3, SNR > 50 dB)
+        assert vrms < 3e-4 and vdiff < 5e-3, f"Vocoder Harmonic+OLA mismatch: max={vdiff:.2e}, rms={vrms:.2e} (d1={d1_max:.2e}/{d1_rms:.2e}, d2={d2_max:.2e}/{d2_rms:.2e})"
 
-        # a9 硬门禁：验证切比雪夫谐波 STFT 载波在单位滤波器下满足精确 Hann² COLA（零 93.75 Hz 帧率纹波）
+        # a9/a11 硬门禁：验证谐波 STFT 载波在单位滤波器下满足精确 Hann² COLA（零 93.75 Hz 帧率纹波）
         hs_test = voc.harm_source
         f0_const = torch.full((1, 48), math.log(237.0), dtype=torch.float32)
         uv_const = torch.full((1, 48), 20.0, dtype=torch.float32)
@@ -3936,9 +4624,25 @@ def run_architecture_and_streaming_tests():
         t_ref = torch.arange(48 * CFG["hop_length"], dtype=torch.float64) / float(CFG["sample_rate"])
         w_exact = torch.zeros_like(w_cola)
         nyq_lim_c = 0.45 * float(CFG["sample_rate"])
-        for h_ord in range(1, hs_test.n_harmonics + 1):
-            nyq_w = max(0.0, min(1.0, (nyq_lim_c - f0_real * h_ord) / 500.0)) if hs_test.use_chirp else (1.0 if f0_real * h_ord < nyq_lim_c else 0.0)
-            w_exact = w_exact + (hs_test.harm_amps[h_ord - 1] * nyq_w) * torch.cos(2.0 * math.pi * h_ord * (phi0_c + f0_real * t_ref)).float()
+        if hs_test.osc_mode == "closed_form":
+            alpha_ref = 0.24
+            r_ref = min(0.968, max(0.70, math.exp(-alpha_ref * (f0_real / 1000.0))))
+            k_real_c = max(1.0, nyq_lim_c / f0_real)
+            k_int_c = int(math.floor(k_real_c))
+            k_frac_c = k_real_c - k_int_c
+            p2_c = 0.0
+            for h_ord in range(1, k_int_c + 1):
+                a_h = r_ref ** h_ord
+                w_exact = w_exact + a_h * torch.cos(2.0 * math.pi * h_ord * (phi0_c + f0_real * t_ref)).float()
+                p2_c += 0.5 * (a_h ** 2)
+            a_top = k_frac_c * (r_ref ** (k_int_c + 1))
+            w_exact = w_exact + a_top * torch.cos(2.0 * math.pi * (k_int_c + 1) * (phi0_c + f0_real * t_ref)).float()
+            p2_c += 0.5 * (a_top ** 2)
+            w_exact = w_exact / math.sqrt(p2_c + 1e-8) * 0.11
+        else:
+            for h_ord in range(1, hs_test.n_harmonics + 1):
+                nyq_w = max(0.0, min(1.0, (nyq_lim_c - f0_real * h_ord) / 500.0)) if hs_test.use_chirp else (1.0 if f0_real * h_ord < nyq_lim_c else 0.0)
+                w_exact = w_exact + (hs_test.harm_amps[h_ord - 1] * nyq_w) * torch.cos(2.0 * math.pi * h_ord * (phi0_c + f0_real * t_ref)).float()
         cola_err = (w_cola[1024:-1024] - w_exact[1024:-1024]).abs().max().item()
         assert cola_err < 1e-4, f"Harmonic STFT COLA error too large: {cola_err:.2e}"
 
@@ -3975,7 +4679,28 @@ def run_architecture_and_streaming_tests():
         ctc_anch = forward_sum_loss(lp_anch, tl_g, ml_g).item()
         assert ctc_anch > ctc_unif + 2.0, f"BUG: sparse-anchor shortcut ({ctc_anch:.2f}) not penalized over uniform ({ctc_unif:.2f})!"
 
-        print(f"  [PASS] {'CausalVocosLite+Harm (a10)':26s} | ★ ACTIVE | {count_params_m(voc):.2f}M | OLA rms={vrms:.2e} | Carrier={hs_exact_diff:.1e} | COLA={cola_err:.2e} | GlideCoh={glide_ola_coh:.3f}")
+        # a11/a11.1 额外硬门禁：结构性 DC/Nyquist 零泄漏（free_a11 与 physics_a11）+ physics_a11 最小相位基底严格因果性
+        if voc.head.head_mode in ("free_a11", "physics_a11"):
+            if voc.head.head_mode == "physics_a11":
+                _pm_b = voc.head.phi_fused[:, : voc.head.n_bins].numpy()
+                _pp_b = voc.head.phi_fused[:, voc.head.n_bins :].numpy()
+                _ceps_chk = np.fft.irfft(_pm_b[12] + 1j * _pp_b[12], n=CFG["n_fft"])
+                assert float(np.sum(_ceps_chk[CFG["n_fft"] // 2 + 1 :] ** 2)) < 1e-10, "BUG: phi_min cepstrum is not causal!"
+                _w_vt = np.cos(np.linspace(0.0, 3.0 * np.pi, _pm_b.shape[0]))
+                _lm_vt, _ph_vt = _w_vt @ _pm_b, _w_vt @ _pp_b
+                _ir_p = np.fft.irfft(np.exp(_lm_vt + 1j * _ph_vt), n=CFG["n_fft"])
+                _ir_m = np.fft.irfft(np.exp(_lm_vt - 1j * _ph_vt), n=CFG["n_fft"])
+                _anti_p = float(np.sum(_ir_p[CFG["n_fft"] // 2 + 1 :] ** 2))
+                _anti_m = float(np.sum(_ir_m[CFG["n_fft"] // 2 + 1 :] ** 2))
+                assert _anti_p < 1e-6 and _anti_p < 0.01 * _anti_m, f"BUG: phi_min sign/causality failed! anti+={_anti_p:.2e} anti-={_anti_m:.2e}"
+            _h_dc = torch.complex(torch.randn(1, 8, voc.head.n_bins), torch.randn(1, 8, voc.head.n_bins))
+            _fr_dc, _aux_dc = voc.head._frames_to_time(
+                torch.randn(1, 8, CFG["vocoder_dim"]), harm_spec=_h_dc, return_aux=True, uv_prob=torch.full((1, 8), 0.7)
+            )
+            assert torch.isfinite(_fr_dc).all(), f"BUG: non-finite {voc.head.head_mode} output frame!"
+            assert float(_aux_dc["dc_nyq_max"].item()) == 0.0, f"BUG: DC/Nyquist non-zero leak = {_aux_dc['dc_nyq_max'].item():.2e}!"
+            assert float(voc.head.dc_nyq_mask[..., 0].item()) == 0.0 and float(voc.head.dc_nyq_mask[..., -1].item()) == 0.0
+        print(f"  [PASS] {'CausalVocosLite (a11.1)':26s} | ★ ACTIVE | {count_params_m(voc):.2f}M | OLA rms={vrms:.2e} | Carrier={hs_exact_diff:.1e} | COLA={cola_err:.2e} | GlideCoh={glide_ola_coh:.3f}")
 
     # a8 硬门禁 1b：零声学信息梯度自愈检验（纯随机偏置在 forward_sum_loss 梯度下降 60 步后必须自愈回对角线，绝不坍缩成稀疏锚点！）
     torch.manual_seed(42)
@@ -3999,11 +4724,13 @@ def run_architecture_and_streaming_tests():
     assert d1_fin < 0.15 and d1_fin <= d1_init, f"BUG: Forward-Sum amplified random bias into anchor collapse! dur1: {d1_init:.1%} -> {d1_fin:.1%}"
     print(f"  [PASS] {'Aligner Anti-Collapse (a8)':26s} | ctc(anch={ctc_anch:.2f} > unif={ctc_unif:.2f}) | bias_heal dur1: {d1_init:.0%}->{d1_fin:.0%} | blank=-1.0")
 
-    # a10 硬门禁 2：CausalHarmonicSource 梯度隔离 + 相位/头正则/3通道 SpecDisc/2D MelPatchDisc 全零静音无 NaN 梯度校验 + GT-F0 GTA 校验
+    # a11 硬门禁 2：CausalHarmonicSource 梯度隔离 (pitch_out=0, tilt_head>0) + 物理头/正则/3通道 SpecDisc/2D MelPatchDisc 全零静音无 NaN + GT-F0 GTA
     voc_g = CausalVocosLite(
         n_mels=CFG["n_mels"], dim=CFG["vocoder_dim"], n_fft=CFG["n_fft"], hop_length=CFG["hop_length"],
         lookahead=CFG["vocoder_lookahead"], sample_rate=CFG["sample_rate"],
         n_harmonics=CFG["vocoder_n_harmonics"], use_chirp=CFG["vocoder_chirp"],
+        osc_mode=CFG["vocoder_osc_mode"], head_mode=CFG["vocoder_head_mode"],
+        ffn_mult=CFG["vocoder_ffn_mult"],
     ).train()
     voc_g.set_mel_stats(torch.linspace(-7.0, -3.0, CFG["n_mels"]), torch.linspace(1.5, 2.5, CFG["n_mels"]))
     mel_g = torch.randn(2, CFG["n_mels"], 32) * 2.0 - 5.0
@@ -4012,7 +4739,14 @@ def run_architecture_and_streaming_tests():
     (wav_g.pow(2).mean() + l_phs_g + l_nreg_g).backward()
     assert voc_g.harm_source.pitch_out.weight.grad is None, "BUG: waveform/GAN gradient leaked into pitch_out through _oscillate!"
     assert voc_g.harm_source.in_proj.weight.grad is not None and voc_g.harm_source.in_proj.weight.grad.abs().sum().item() > 0.0
-    assert voc_g.head.out.weight.grad is not None and voc_g.head.out.weight.grad.abs().sum().item() > 0.0
+    if voc_g.harm_source.osc_mode == "closed_form":
+        assert voc_g.harm_source.tilt_head.weight.grad is not None and voc_g.harm_source.tilt_head.weight.grad.abs().sum().item() > 0.0
+    if voc_g.head.head_mode == "physics_a11":
+        assert voc_g.head.vt_head.weight.grad is not None and voc_g.head.vt_head.weight.grad.abs().sum().item() > 0.0
+        assert voc_g.head.res_out.weight.grad is not None and voc_g.head.res_out.weight.grad.abs().sum().item() > 0.0
+        assert voc_g.head.bap_head.weight.grad is not None and voc_g.head.bap_head.weight.grad.abs().sum().item() > 0.0
+    else:
+        assert voc_g.head.out.weight.grad is not None and voc_g.head.out.weight.grad.abs().sum().item() > 0.0
     voc_g.zero_grad()
     _, vf0_g2, _ = voc_g.forward_with_aux(mel_g)
     F.l1_loss(vf0_g2, torch.full_like(vf0_g2, 5.48)).backward()
@@ -4054,9 +4788,15 @@ def run_architecture_and_streaming_tests():
     _mm_g = torch.arange(96)[None, :] < _ml[:, None]
     _m_real_a = _mel.clone(); _m_real_b = _mel.clone(); _m_real_b[1, :, 72:] = 999.0
     _m_fake = torch.zeros(2, CFG["n_mels"], 96, requires_grad=True)
-    _ro_a, _fo_a, _, _ = md_g(_m_real_a, _m_fake, mel_mask=_mm_g)
+    _ro_a, _fo_a, _rf_a, _ff_a = md_g(_m_real_a, _m_fake, mel_mask=_mm_g)
     _ro_b, _, _, _ = md_g(_m_real_b, _m_fake.detach(), mel_mask=_mm_g)
     assert all(torch.equal(a, b) for a, b in zip(_ro_a, _ro_b)), "BUG: MelPatchDiscriminator leaked padded frames!"
+    # 分桶补零（默认 64 帧）与不补零的前向逐元素等价（容差内）：验证输出按原时间长度切片正确
+    _md_np = MelPatchDiscriminator(pad_multiple=0).train(); _md_np.load_state_dict(md_g.state_dict())
+    _ro_n, _fo_n, _rf_n, _ff_n = _md_np(_m_real_a, _m_fake.detach(), mel_mask=_mm_g)
+    _flat = lambda ro, fo, rf, ff: ro + fo + [f for _l in rf for f in _l] + [f for _l in ff for f in _l]
+    for _a, _b in zip(_flat(_ro_a, _fo_a, _rf_a, _ff_a), _flat(_ro_n, _fo_n, _rf_n, _ff_n)):
+        assert _a.shape == _b.shape and torch.allclose(_a.float(), _b.float(), atol=1e-4, rtol=2e-2), "BUG: bucket-padded MelPatchDiscriminator differs from unpadded!"
     _l_md = sum(f.pow(2).mean() for f in _fo_a)
     _l_md.backward()
     assert torch.isfinite(_l_md) and torch.isfinite(_m_fake.grad).all(), "NaN grad on zero mel in MelPatchDiscriminator!"
@@ -4065,7 +4805,13 @@ def run_architecture_and_streaming_tests():
     _zp, _zn = vocoder_head_reg_loss(_z_aux, torch.zeros(2, 16))
     (_zp + _zn).backward()
     assert torch.isfinite(_zp) and torch.isfinite(_zn) and torch.isfinite(_z_aux["p_h"].grad).all() and torch.isfinite(_z_aux["amp_n"].grad).all()
-    print(f"  [PASS] {'a10 Phase/MelDisc/GTA Gate':26s} | pitch grad=0 | MelPatchDisc mask-exact | zero-silence finite | GTA(GT-F0) OK")
+    # 验证 a11 prosody_delta_std_loss 在全零掩码与正常轨迹上均有限无 NaN
+    _pr_z = torch.zeros(2, 16, requires_grad=True)
+    _pl_z, _ = prosody_delta_std_loss(_pr_z, torch.zeros(2, 16), torch.zeros(2, 16, dtype=torch.bool))
+    _pl_z.backward()
+    assert torch.isfinite(_pl_z) and torch.isfinite(_pr_z.grad).all(), "NaN grad in prosody_delta_std_loss on empty mask!"
+    _grad_tag = "tilt/vt/bap" if voc_g.head.head_mode == "physics_a11" else ("tilt/head" if voc_g.harm_source.osc_mode == "closed_form" else "head")
+    print(f"  [PASS] {'a11 Phys/Sink/XSA/GTA Gate':26s} | pitch grad=0 | {_grad_tag} grad>0 | MelDisc exact/bucket | delta_std finite | GTA OK")
     print("=" * 72)
 
 
@@ -4165,6 +4911,41 @@ def _extract_single_item(args):
         except Exception:
             pass
         feat_file.unlink(missing_ok=True)
+    fb_dir = cfg_sub.get("audio_fallback_dir")
+    if fb_dir and pids:
+        fb_file = Path(fb_dir) / feat_file.name
+        if fb_file.exists():
+            try:
+                old = torch.load(fb_file, map_location="cpu", weights_only=False)
+                if "mel" in old and "uv" in old and "wav" in old and 4 <= len(pids) <= 240:
+                    n_frames = int(old["mel"].shape[-1])
+                    if n_frames >= len(pids) * 2:
+                        wav_t = decode_wav_tensor(old["wav"])
+                        dur_sec = float(wav_t.shape[0]) / cfg_sub["sample_rate"]
+                        if cfg_sub["min_audio_sec"] <= dur_sec <= cfg_sub["max_audio_sec"]:
+                            d = {
+                                "utt_id": it["utt_id"],
+                                "text": it["text"],
+                                "phoneme_ids": torch.tensor(pids, dtype=torch.long),
+                                "lang_ids": torch.tensor(lids, dtype=torch.long),
+                                "boundary_ids": torch.tensor(bids, dtype=torch.long),
+                                "mel": old["mel"],
+                                "log_f0": old["log_f0"],
+                                "log_energy": old["log_energy"],
+                                "uv": old["uv"],
+                                "wav": old["wav"],
+                            }
+                            atomic_torch_save(d, feat_file)
+                            return (
+                                it, feat_file_str, dur_sec,
+                                d["mel"].float().numpy(),
+                                d["log_f0"].float().numpy(),
+                                d["log_energy"].float().numpy(),
+                                d["uv"].float().numpy(),
+                                len(pids), n_frames,
+                            )
+            except Exception:
+                pass
     try:
         wav = load_and_normalize_wav(Path(it["wav_path"]), cfg_sub["sample_rate"])
     except Exception:
@@ -4200,11 +4981,13 @@ def _extract_single_item(args):
 
 def download_and_prepare_dataset(cfg):
     src = cfg["dataset_source"]
-    tag = f"{src}_{DATASET_CACHE_VER}_max{cfg['max_train_hours']}h"
+    _cache_ver = f"{DATASET_CACHE_VER}_{EN_G2P_VER}" if src in ("ljspeech", "custom_bilingual") else DATASET_CACHE_VER
+    tag = f"{src}_{_cache_ver}_max{cfg['max_train_hours']}h"
     storage_raw_dir = STORAGE_ROOT / "datasets" / "raw"
     local_raw_dir = LOCAL_WORK / "data" / src
-    # 所有档位共享同一个单样本 v3 特征池目录，避免 8h -> 20h 重复提取已有句子的特征！
-    shared_feat_dir = LOCAL_WORK / "cache" / f"{src}_{DATASET_CACHE_VER}_pool"
+    # 所有档位共享同一个单样本特征池目录，避免 8h -> 20h 重复提取已有句子的特征！
+    shared_feat_dir = LOCAL_WORK / "cache" / f"{src}_{_cache_ver}_pool"
+    audio_fallback_dir = (LOCAL_WORK / "cache" / f"{src}_{DATASET_CACHE_VER}_pool") if _cache_ver != DATASET_CACHE_VER else None
     local_feat_dir = LOCAL_WORK / "cache" / tag
     local_manifest = local_feat_dir / "manifest.json"
     storage_shards_dir = STORAGE_ROOT / "datasets" / f"{tag}_shards"
@@ -4392,6 +5175,8 @@ def download_and_prepare_dataset(cfg):
     cand_items = val_cands + train_pool[:est_train_needed]
 
     cfg_sub = {k: cfg[k] for k in ("sample_rate", "hop_length", "min_audio_sec", "max_audio_sec")}
+    if audio_fallback_dir is not None and audio_fallback_dir.exists():
+        cfg_sub["audio_fallback_dir"] = str(audio_fallback_dir)
     tasks = []
     for is_val_cand, it in [(True, x) for x in val_cands] + [(False, x) for x in train_pool[:est_train_needed]]:
         feat_file_str = str(shared_feat_dir / f"{it['utt_id']}.pt")
@@ -4491,7 +5276,7 @@ def download_and_prepare_dataset(cfg):
     total_hours = round((train_sec + sum(x["dur_sec"] for x in val_list)) / 3600.0, 3)
     meta = {
         "source": src,
-        "cache_version": DATASET_CACHE_VER,
+        "cache_version": _cache_ver,
         "total_hours": total_hours,
         "train_hours": round(train_sec / 3600.0, 3),
         "train_count": len(train_list),
@@ -4561,13 +5346,38 @@ def denorm_mel(m): return m * MEL_STD.to(m.device) + MEL_MEAN.to(m.device)
 
 
 class AcousticDataset(Dataset):
-    def __init__(self, entries):
+    def __init__(self, entries, ram_cache: bool = None):
         self.entries = entries
+        if ram_cache is None:
+            ram_cache = bool(CFG.get("ram_cache", True)) and (len(entries) <= 15000) and (os.name != "nt" or CFG["num_workers"] == 0)
+        self._cache = None
+        if ram_cache and len(entries) > 0:
+            cache = []
+            for e in entries:
+                d = torch.load(e["feat_path"], map_location="cpu", weights_only=False)
+                pids = d["phoneme_ids"]
+                bids = d["boundary_ids"] if "boundary_ids" in d else torch.zeros_like(pids)
+                uv = d["uv"] if "uv" in d else torch.ones_like(d["log_f0"])
+                cache.append((
+                    pids, d["lang_ids"], bids,
+                    ((d["mel"].float() - MEL_MEAN) / MEL_STD).half(),
+                    ((d["log_f0"].float() - STATS["f0_mean"]) / STATS["f0_std"]).half(),
+                    ((d["log_energy"].float() - STATS["e_mean"]) / STATS["e_std"]).half(),
+                    uv.half(),
+                ))
+            self._cache = cache
+            print(f"[RAM Cache] AcousticDataset 已预加载 {len(cache)} 条特征至内存 (FP16)", flush=True)
 
     def __len__(self):
         return len(self.entries)
 
     def __getitem__(self, idx):
+        if self._cache is not None:
+            pids, lids, bids, mel_h, f0_h, e_h, uv_h = self._cache[idx]
+            return {
+                "phoneme_ids": pids, "lang_ids": lids, "boundary_ids": bids,
+                "mel": mel_h.float(), "f0": f0_h.float(), "energy": e_h.float(), "uv": uv_h.float(),
+            }
         d = torch.load(self.entries[idx]["feat_path"], map_location="cpu", weights_only=False)
         pids = d["phoneme_ids"]
         bids = d["boundary_ids"] if "boundary_ids" in d else torch.zeros_like(pids)
@@ -4603,35 +5413,65 @@ def acoustic_collate(batch):
     return pids, lids, bids, t_lens, mels, f0s, es, uvs, m_lens
 
 
+def preload_vocoder_ram_cache(entries):
+    """将声码器 (wav, mel, log_f0, uv) 压缩常驻内存，供 Stage 1/2 共享，消除磁盘随机 IO。"""
+    cache = []
+    for e in entries:
+        d = torch.load(e["feat_path"], map_location="cpu", weights_only=False)
+        uv = d["uv"] if "uv" in d else torch.ones_like(d["log_f0"])
+        cache.append((d["wav"], d["mel"].half(), d["log_f0"].half(), uv.half()))
+    print(f"[RAM Cache] VocoderDataset 已预加载 {len(cache)} 条音频与特征至内存 (共享 Stage1/2)", flush=True)
+    return cache
+
+
 class VocoderDataset(Dataset):
     """零 CPU-STFT 开销、逐样本对齐的声码器数据集：
     直接从缓存切片严格中心对齐的 (mel_seg, f0_seg, uv_seg, wav_seg)，并在 Stage 2 按 gta_prob 混入声学模型预测的 GTA Mel！"""
 
-    def __init__(self, entries, seg_frames: int = 64, gta_dir: Path = None, gta_prob: float = 0.0):
+    def __init__(self, entries, seg_frames: int = 64, gta_dir: Path = None, gta_prob: float = 0.0, shared_cache=None):
         self.entries = entries
         self.seg_frames = seg_frames
         self.hop = CFG["hop_length"]
         self.seg_samples = seg_frames * self.hop
         self.gta_dir = gta_dir
         self.gta_prob = gta_prob
+        self._cache = shared_cache
+        self._gta_cache = None
+        if shared_cache is not None and gta_dir is not None and gta_prob > 0.0:
+            gc_list = []
+            for e in entries:
+                gp = gta_dir / f"{e['utt_id']}.pt"
+                gc_list.append(torch.load(gp, map_location="cpu", weights_only=True).half() if gp.exists() else None)
+            self._gta_cache = gc_list
+            print(f"[RAM Cache] VocoderDataset 已预加载 {sum(x is not None for x in gc_list)} 条 GTA Mel 至内存", flush=True)
 
     def __len__(self):
         return len(self.entries)
 
     def __getitem__(self, idx):
         entry = self.entries[idx]
-        d = torch.load(entry["feat_path"], map_location="cpu", weights_only=False)
-        wav = decode_wav_tensor(d["wav"])
-        mel_src = d["mel"].float()
-        if self.gta_dir is not None and self.gta_prob > 0.0 and random.random() < self.gta_prob:
-            gta_path = self.gta_dir / f"{entry['utt_id']}.pt"
-            if gta_path.exists():
-                mel_gta = torch.load(gta_path, map_location="cpu", weights_only=True).float()
-                if mel_gta.shape == mel_src.shape:
-                    mel_src = mel_gta
-
-        f0_full = d["log_f0"].float()
-        uv_full = d["uv"].float() if "uv" in d else torch.ones_like(f0_full)
+        if self._cache is not None:
+            wav_raw, mel_h, f0_h, uv_h = self._cache[idx]
+            wav = decode_wav_tensor(wav_raw)
+            mel_src = mel_h.float()
+            if self._gta_cache is not None and self.gta_prob > 0.0 and random.random() < self.gta_prob:
+                mg = self._gta_cache[idx]
+                if mg is not None and mg.shape == mel_src.shape:
+                    mel_src = mg.float()
+            f0_full = f0_h.float()
+            uv_full = uv_h.float()
+        else:
+            d = torch.load(entry["feat_path"], map_location="cpu", weights_only=False)
+            wav = decode_wav_tensor(d["wav"])
+            mel_src = d["mel"].float()
+            if self.gta_dir is not None and self.gta_prob > 0.0 and random.random() < self.gta_prob:
+                gta_path = self.gta_dir / f"{entry['utt_id']}.pt"
+                if gta_path.exists():
+                    mel_gta = torch.load(gta_path, map_location="cpu", weights_only=True).float()
+                    if mel_gta.shape == mel_src.shape:
+                        mel_src = mel_gta
+            f0_full = d["log_f0"].float()
+            uv_full = d["uv"].float() if "uv" in d else torch.ones_like(f0_full)
         n_f = min(mel_src.shape[-1], f0_full.shape[0], uv_full.shape[0])
         need_wav = n_f * self.hop
         if wav.shape[0] < need_wav:
@@ -4653,44 +5493,168 @@ class VocoderDataset(Dataset):
 
 
 class BucketBatchSampler:
-    """按 mel 帧长加微扰分桶的批采样器：每轮减少 30-40% 右填充，同时加速 chunk_attn 与 CPU Viterbi 对齐。"""
+    """按 Mel 帧长近似分桶（带 ±15% 随机扰动，每 epoch 重排）再随机打乱批次顺序。
+    支持可选动态帧数预算 max_frames_budget：短中句自动放大每批样本数（不超过 max_batch_size），
+    在严守最坏显存上限的同时把 8GB 显存上的平均吞吐提升 1.4x-1.7x。"""
 
-    def __init__(self, entries, batch_size: int, drop_last: bool = True, seed: int = 42, jitter: float = 0.15):
+    def __init__(self, entries, batch_size: int, drop_last: bool = True, seed: int = 42, jitter: float = 0.15,
+                 max_frames_budget: int = 0, max_batch_size: int = 0):
         self.lengths = [int(e.get("n_frames", 1)) for e in entries]
-        self.batch_size = batch_size
+        self.batch_size = max(1, int(batch_size))
         self.drop_last = drop_last
         self.seed = seed
         self.jitter = jitter
+        self.max_frames_budget = max(0, int(max_frames_budget))
+        self.max_batch_size = max(self.batch_size, int(max_batch_size)) if max_batch_size > 0 else self.batch_size
         self.epoch = 0
+        self._est_batches = self._build_batches(random.Random(self.seed))
+
+    def _build_batches(self, rng):
+        noisy = [(l * (1.0 + rng.uniform(-self.jitter, self.jitter)), i) for i, l in enumerate(self.lengths)]
+        noisy.sort(key=lambda x: x[0])
+        order = [i for _, i in noisy]
+        if self.max_frames_budget <= 0:
+            batches = [order[k : k + self.batch_size] for k in range(0, len(order), self.batch_size)]
+            if self.drop_last and len(batches) > 1 and len(batches[-1]) < self.batch_size:
+                batches.pop()
+            return batches
+        batches, cur, cur_max = [], [], 0
+        for idx in order:
+            l = self.lengths[idx]
+            nxt_max = l if l > cur_max else cur_max
+            if cur and (len(cur) >= self.max_batch_size or nxt_max * (len(cur) + 1) > self.max_frames_budget):
+                batches.append(cur)
+                cur, cur_max = [idx], l
+            else:
+                cur.append(idx)
+                cur_max = nxt_max
+        if cur and (not self.drop_last or len(batches) == 0 or len(cur) >= max(2, self.batch_size // 2)):
+            batches.append(cur)
+        return batches
+
+    @property
+    def avg_batch_size(self) -> float:
+        n_b = max(1, len(self._est_batches))
+        n_s = sum(len(b) for b in self._est_batches)
+        return float(n_s) / float(n_b)
 
     def __iter__(self):
         rng = random.Random(self.seed + self.epoch)
         self.epoch += 1
-        noisy = [(l * (1.0 + rng.uniform(-self.jitter, self.jitter)), i) for i, l in enumerate(self.lengths)]
-        noisy.sort(key=lambda x: x[0])
-        order = [i for _, i in noisy]
-        batches = [order[k : k + self.batch_size] for k in range(0, len(order), self.batch_size)]
-        if self.drop_last and len(batches) > 1 and len(batches[-1]) < self.batch_size:
-            batches.pop()
+        batches = self._build_batches(rng)
         rng.shuffle(batches)
         yield from batches
 
     def __len__(self):
+        if self.max_frames_budget > 0:
+            return max(1, len(self._est_batches))
         if self.drop_last and len(self.lengths) >= self.batch_size:
             return len(self.lengths) // self.batch_size
         return max(1, (len(self.lengths) + self.batch_size - 1) // self.batch_size)
 
 
+# ==============================================================================
+# 显存预算：按显存提前推算各阶段 batch size（预计峰值不超过 显存 x vram_cap_ratio，默认 90%）
+# 系数为本机实测（RTX 5060 Laptop 8GB、bf16 autocast、PyTorch 分配器峰值预留量，单位 GiB）：
+#   声学训练（含 MelGAN 判别器，按最长语句的最坏批次）：0.12 + bs * 2.1e-3 * 最长语句音素数
+#     （实测每样本占用随语句长度线性增长；按音素数归一后 L12/W72 与 L8/W48 两个配置的系数相差 <5%，取较大者）
+#   声学 GTA 导出（纯推理）：0.12 + bs * 0.023
+#   声码器训练（分段定长，含编译判别器）：bs * 0.154
+# 另加 PyTorch 分配器之外的占用（CUDA 上下文、cuDNN/cuBLAS 句柄、其他进程）：取实测值与 0.6 GiB 的较大者。
+# 显式指定的 --batch-size / --vocoder-batch-size 始终优先，预计峰值超过上限时给出警告。
+# ==============================================================================
+VRAM_TOTAL_GIB = torch.cuda.get_device_properties(0).total_memory / 2**30 if torch.cuda.is_available() else 0.0
+VRAM_CAP_GIB = VRAM_TOTAL_GIB * float(CFG.get("vram_cap_ratio", 0.90))
+# 各阶段 bs 上限（可用 AETHER_ACOUSTIC_BS_MAX / AETHER_VOCODER_BS_MAX 覆写）。步数按基准 bs 等比缩放，bs 越大更新次数越少：
+# 声码器是 GAN 训练，过大的 bs 会把交替对抗步数砍得过少（bs=32/48 时 Stage 2 仅剩 10.5k/7k 步），默认上限锁定 16（保持 >=21k GAN 步）。
+ACOUSTIC_BS_MAX = int(os.environ.get("AETHER_ACOUSTIC_BS_MAX", "256"))
+VOCODER_BS_MAX = int(os.environ.get("AETHER_VOCODER_BS_MAX", "16"))
+GTA_BS_MAX = ACOUSTIC_BS_MAX
+
+
+def vram_overhead_gib():
+    """PyTorch 分配器之外的显存占用：CUDA 上下文、cuDNN/cuBLAS 句柄，以及驱动能报告的其他进程占用。"""
+    if not torch.cuda.is_available():
+        return 0.0
+    _free_b, _total_b = torch.cuda.mem_get_info()
+    return max(0.6, (_total_b - _free_b) / 2**30 - torch.cuda.memory_reserved() / 2**30)
+
+
+def fit_batch_size(per_sample: float, fixed: float, bs_max: int, name: str, bs_override: int = 0):
+    """返回预计峰值不超过显存上限的最大 batch size（只取 2 的幂或 3x2 的幂：1,2,3,4,6,8,12,16,24,32,48,64...），并打印预计峰值。"""
+    if not torch.cuda.is_available():
+        return int(bs_override)
+    _avail = VRAM_CAP_GIB - vram_overhead_gib() - fixed
+    _raw = int(_avail / max(per_sample, 1e-6))
+    _cands = [c for _k in range(0, 9) for c in (2 ** _k, 3 * 2 ** _k)]  # 2 的幂与 3x2 的幂
+    _bs = int(max([c for c in _cands if c <= _raw and c <= bs_max] or [1]))
+    if bs_override:
+        _bs = int(bs_override)
+    _est = fixed + _bs * per_sample + vram_overhead_gib()
+    _warn = "" if _est <= VRAM_CAP_GIB + 1e-9 else f"  [WARN: 超过显存上限 {VRAM_CAP_GIB:.2f} GiB，可能 OOM]"
+    print(f"[Batch Plan] {name}: bs={_bs}{'（显式指定）' if bs_override else ''} | 预计峰值 {_est:.2f} GiB / 上限 {VRAM_CAP_GIB:.2f} GiB（显存 {VRAM_TOTAL_GIB:.1f} GiB 的 {CFG.get('vram_cap_ratio', 0.90):.0%}）{_warn}", flush=True)
+    return _bs
+
+
+# 声学训练：若存在未完结断点且未显式指定 --batch-size，优先锁定断点记录的 batch_size 防显存波动漂移步数与 LR 日程；
+# 否则以训练集中最长语句的帧数/音素数取保守上界推算最坏批次峰值（含 MelGAN 阶段）。
+_ac_resume_bs = 0
+if (not _bs_override) and EXPERIMENTS:
+    _p_run_dir = STORAGE_ROOT / "runs" / f"{EXPERIMENTS[0][0]}_{CFG['acoustic_suffix']}"
+    _p_latest, _p_best, _p_done = _p_run_dir / "latest.pt", _p_run_dir / "best.pt", _p_run_dir / ".done"
+    if _p_latest.exists() and not (SKIP_IF_DONE and _p_done.exists() and _p_best.exists()):
+        try:
+            _p_ck = torch.load(_p_latest, map_location="cpu", weights_only=False)
+            _ac_resume_bs = int((_p_ck.get("cfg") or {}).get("batch_size", 0) or 0)
+            if _ac_resume_bs > 0:
+                print(f"[Batch Plan] 检测到未完结声学断点 {_p_latest.name}，锁定断点 batch_size={_ac_resume_bs} 以保持总步数与学习率日程一致", flush=True)
+        except Exception:
+            _ac_resume_bs = 0
+if torch.cuda.is_available():
+    _longest = max(DATASET_META["train"], key=lambda _e: int(_e.get("n_frames", 1)))
+    _long_frames = int(_longest.get("n_frames", 200))
+    try:
+        _long_phones = int(torch.load(_longest["feat_path"], map_location="cpu", weights_only=False)["phoneme_ids"].numel())
+    except Exception:
+        _long_phones = max(8, _long_frames // 9)
+    _eff_long_phones = max(_long_phones, _long_frames // 9, 8)
+    _ac_bs_req = int(_bs_override) if _bs_override else _ac_resume_bs
+    _ac_bs = fit_batch_size(2.1e-3 * _eff_long_phones, 0.12, ACOUSTIC_BS_MAX, f"声学训练（含 MelGAN；最长语句 {_long_frames} 帧 / {_long_phones} 音素）", _ac_bs_req)
+    _apply_acoustic_batch(max(1, min(_ac_bs, len(DATASET_META["train"]))))
+    print(f"[Batch Plan] 声学训练步数: {CFG['acoustic_steps_eff']}（基准 bs={CFG['steps_ref_batch']} x {CFG['acoustic_steps']} 步，按 batch 等比缩放）", flush=True)
+elif _ac_resume_bs > 0:
+    _apply_acoustic_batch(max(1, min(_ac_resume_bs, len(DATASET_META["train"]))))
+
+
+_ac_nw = CFG["num_workers"]
+_val_nw = min(2, CFG["num_workers"])
+_use_dyn_bs = bool(CFG.get("dynamic_batch", True)) and (_ac_resume_bs == 0) and (len(DATASET_META["train"]) >= CFG["batch_size"] * 2)
+_dyn_budget = 0
+_dyn_max_bs = CFG["batch_size"]
+if _use_dyn_bs:
+    _max_f_ds = max(int(_e.get("n_frames", 200)) for _e in DATASET_META["train"])
+    _dyn_budget = int(CFG["batch_size"]) * _max_f_ds
+    _dyn_max_bs = min(int(CFG["batch_size"]) * 3, ACOUSTIC_BS_MAX)
+_train_sampler = BucketBatchSampler(
+    DATASET_META["train"], batch_size=CFG["batch_size"], drop_last=True, seed=CFG["seed"],
+    max_frames_budget=_dyn_budget, max_batch_size=_dyn_max_bs,
+)
+if _use_dyn_bs and _train_sampler.avg_batch_size > CFG["batch_size"] * 1.05:
+    _avg_bs = _train_sampler.avg_batch_size
+    CFG["acoustic_steps_eff"] = max(1, round(CFG["acoustic_steps"] * float(CFG["steps_ref_batch"]) / _avg_bs))
+    print(f"[Dynamic Batch] 帧预算={_dyn_budget} (长句 bs={CFG['batch_size']}, 短句上限 {_dyn_max_bs}) -> 平均 bs={_avg_bs:.1f} | 有效步数={CFG['acoustic_steps_eff']}（样本总量恒定）", flush=True)
 train_loader = DataLoader(
     AcousticDataset(DATASET_META["train"]),
-    batch_sampler=BucketBatchSampler(DATASET_META["train"], batch_size=CFG["batch_size"], drop_last=True, seed=CFG["seed"]),
-    num_workers=CFG["num_workers"], pin_memory=torch.cuda.is_available(),
+    batch_sampler=_train_sampler,
+    num_workers=_ac_nw, pin_memory=torch.cuda.is_available(),
+    persistent_workers=(_ac_nw > 0), **({"prefetch_factor": 4} if _ac_nw > 0 else {}),
     collate_fn=acoustic_collate,
 )
 val_loader = DataLoader(
     AcousticDataset(DATASET_META["val"]),
     batch_size=min(16, max(1, len(DATASET_META["val"]))), shuffle=False,
-    num_workers=min(2, CFG["num_workers"]), collate_fn=acoustic_collate,
+    num_workers=_val_nw, persistent_workers=(_val_nw > 0), **({"prefetch_factor": 4} if _val_nw > 0 else {}),
+    collate_fn=acoustic_collate,
 )
 print(f"Train batches/epoch: {len(train_loader)} | Val batches: {len(val_loader)}")
 # ==============================================================================
@@ -4711,8 +5675,10 @@ def _run_step_profile():
         frame_lookahead=CFG["frame_lookahead"],
         first_lookahead=(CFG.get("text_first_lookahead", la) if bb_type == "chunk_attn" else None),
         effective_fmax=CFG.get("effective_fmax"),
+        num_sinks=int(CFG.get("chunk_num_sinks", 2)),
+        use_xsa=bool(CFG.get("chunk_use_xsa", True)),
     ).to(DEVICE).train()
-    opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"])
+    opt = _make_adamw(model.parameters(), lr=CFG["lr_acoustic"])
     pids_all, lids_all, bids_all, tl_all, mels_all, f0_all, e_all, uv_all, ml_all = next(iter(train_loader))
     acc, n_warm = {}, 2
     for it in range(PROFILE_STEPS + n_warm):
@@ -4827,6 +5793,8 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         frame_lookahead=CFG["frame_lookahead"], dropout=CFG["dropout_acoustic"],
         first_lookahead=_first_la, effective_fmax=CFG.get("effective_fmax"),
         init_dur_bias=_init_dur_bias,
+        num_sinks=int(CFG.get("chunk_num_sinks", 2)),
+        use_xsa=bool(CFG.get("chunk_use_xsa", True)),
     ).to(DEVICE)
     n_mels_valid_disc = get_valid_mel_bins(CFG["n_mels"], CFG["sample_rate"], CFG.get("effective_fmax"))
 
@@ -4839,8 +5807,8 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         save_progress_status(exp_name, {"status": "done_cached", "best_val_mel": ckpt.get("best_val_mel")})
         return model.eval()
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=CFG["lr_acoustic"], betas=(0.9, 0.98), weight_decay=1e-2)
-    total_steps = CFG["acoustic_steps"]
+    optimizer = _make_adamw(model.parameters(), lr=CFG["lr_acoustic"], betas=(0.9, 0.98), weight_decay=1e-2)
+    total_steps = CFG["acoustic_steps_eff"]
     warmup = max(200, int(total_steps * 0.05))
 
     def lr_lambda(s):
@@ -4855,9 +5823,12 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
     # a10: 训练期双尺度 2D Mel Patch 判别器（硬对齐锁定后 step_ratio >= 0.50 介入，推理/ONNX 零参数零开销）
     use_mel_gan = (CFG.get("mel_gan_adv_weight", 0.0) > 0.0) or (CFG.get("mel_gan_fm_weight", 0.0) > 0.0)
     mel_gan_start = float(CFG.get("mel_gan_start_ratio", 0.50))
-    mel_disc = MelPatchDiscriminator().to(DEVICE) if use_mel_gan else None
-    opt_md = torch.optim.AdamW(mel_disc.parameters(), lr=CFG.get("lr_mel_disc", 2e-4), betas=(0.8, 0.99)) if use_mel_gan else None
-    md_total_steps = max(1, int(total_steps * (1.0 - mel_gan_start)))
+    _md_chs = tuple(CFG.get("mel_gan_disc_channels", (16, 32, 64, 64)))
+    mel_disc = MelPatchDiscriminator(pad_multiple=int(CFG.get("mel_gan_disc_pad_multiple", 64)), channels=_md_chs).to(DEVICE) if use_mel_gan else None
+    opt_md = _make_adamw(mel_disc.parameters(), lr=CFG.get("lr_mel_disc", 2e-4), betas=(0.8, 0.99)) if use_mel_gan else None
+    md_every = max(1, int(CFG.get("disc_update_every", 2)))
+    md_g_every = max(1, int(CFG.get("mel_gan_g_every", 0) or md_every))
+    md_total_steps = max(1, int(math.ceil(total_steps * (1.0 - mel_gan_start) / float(md_every))))
     sched_md = (
         torch.optim.lr_scheduler.LambdaLR(opt_md, lambda s: 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, float(s) / float(md_total_steps)))))
         if use_mel_gan else None
@@ -4875,6 +5846,8 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
     last_val = {"mel": float("inf"), "infer_mel": float("inf"), "dur_rel": float("inf"), "infer_score": float("inf")}
     step = 0
     prior_elapsed_min = 0.0
+    md_reset_step = -1
+    skip_align_warmup = bool(CFG.get("skip_align_warmup", False))
 
     if storage_latest.exists():
         print(f"\n[Mid-Run Resume] 发现 {exp_name} 未完结断点，正在从 {storage_latest} 精确续训...")
@@ -4885,13 +5858,17 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         if use_mel_gan and "mel_disc" in ckpt:
-            mel_disc.load_state_dict(ckpt["mel_disc"])
-            if "opt_md" in ckpt:
-                opt_md.load_state_dict(ckpt["opt_md"])
-            if "sched_md" in ckpt:
-                sched_md.load_state_dict(ckpt["sched_md"])
-            if "scaler_md" in ckpt:
-                scaler_md.load_state_dict(ckpt["scaler_md"])
+            try:
+                mel_disc.load_state_dict(ckpt["mel_disc"])
+                if "opt_md" in ckpt:
+                    opt_md.load_state_dict(ckpt["opt_md"])
+                if "sched_md" in ckpt:
+                    sched_md.load_state_dict(ckpt["sched_md"])
+                if "scaler_md" in ckpt:
+                    scaler_md.load_state_dict(ckpt["scaler_md"])
+            except RuntimeError as _e_md:
+                md_reset_step = int(ckpt["step"])
+                print(f"  [Warn] 断点 mel_disc 形状与当前通道 {_md_chs} 不匹配，仅重置判别器并启用 400 步 D 热身 + 1600 步 G 渐进恢复: {str(_e_md).splitlines()[0]}", flush=True)
         step = int(ckpt["step"])
         best_val_mel = float(ckpt.get("best_val_mel", float("inf")))
         # 旧断点没有推理路径选模分：置 inf，则续训后的首次验证即重新落盘 best.pt
@@ -4901,26 +5878,63 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         best_hard_unlocked = bool(ckpt.get("best_hard_unlocked", step >= int(total_steps * 0.55)))
         history = ckpt.get("history", history)
         prior_elapsed_min = float(history.get("elapsed_min", 0.0))
+        _ck_bs = int((ckpt.get("cfg") or {}).get("batch_size", 0) or 0)
+        if _ck_bs > 0 and _ck_bs != int(CFG["batch_size"]):
+            print(f"  [Warn] 当前 batch_size={CFG['batch_size']} 与断点记录 batch_size={_ck_bs} 不一致，总步数 ({total_steps}) 与学习率/MelGAN 日程已变化！", flush=True)
         if storage_best.exists() and not _same_path(local_best, storage_best):
             shutil.copy2(storage_best, local_best)
         print(f"  -> 已恢复至 step={step}/{total_steps}, best_val_mel={best_val_mel:.4f}")
     else:
+        _init_src = CFG.get("init_from", "")
+        if _init_src and Path(_init_src).exists():
+            _ick = torch.load(_init_src, map_location=DEVICE, weights_only=False)
+            _isd = _ick["model"] if isinstance(_ick, dict) and "model" in _ick else _ick
+            _msd = model.state_dict()
+            _compat = {k: v for k, v in _isd.items() if k in _msd and tuple(v.shape) == tuple(_msd[k].shape)}
+            _miss, _unexp = model.load_state_dict(_compat, strict=False)
+            if any(k.startswith("aligner.") for k in _compat) and not skip_align_warmup:
+                skip_align_warmup = True
+            print(f"[Warm-Start] 声学模型已从 {_init_src} 热启载入 {len(_compat)}/{len(_msd)} 组权重 (跳过/新增 {len(_miss)} 组, skip_align_warmup={skip_align_warmup})", flush=True)
         infer_p = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("aligner.", "mel_coarse_out.", "align_aux_head."))) / 1e6
         print(f"\n{'='*72}")
         print(f"开始训练主力声学模型: {exp_name} (backbone={backbone_type}, L={lookahead}, infer_params={infer_p:.2f}M)")
         print(f"{'='*72}")
+
+    class _AcousticDecView(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            self.layers = layers
+            self.mid_idx = len(layers) // 2 - 1
+        def forward(self, h):
+            h_mid = None
+            for idx, blk in enumerate(self.layers):
+                h = blk(h)
+                if idx == self.mid_idx:
+                    h_mid = h
+            return h, h_mid
+
+    _ac_dec_view = _AcousticDecView(model.frame_decoder)
+    _ac_dec_call = None
+    if bool(CFG.get("acoustic_compile", True)) and DEVICE.type == "cuda":
+        try:
+            _ac_dec_call = torch.compile(_ac_dec_view, mode="default", dynamic=True)
+            print("[Acoustic] frame_decoder 已启用 torch.compile(default, dynamic=True)", flush=True)
+        except Exception as _e_ac:
+            print(f"[Warn] 声学 frame_decoder torch.compile 不可用，回退 eager: {_e_ac}", flush=True)
+            _ac_dec_call = None
 
     t0 = time.time()
     last_backup_t = time.time()
     eval_every = max(300, total_steps // 10)
     preview_text = "你好，请问今天北京的天气怎么样？" if CFG["dataset_source"] != "ljspeech" else "Hello, how is the weather today?"
     pbar = tqdm(total=total_steps, initial=step)
+    _last_md_t = None
 
     def _save_resumable_latest(cur_step: int):
         nonlocal last_backup_t
         history["elapsed_min"] = round(prior_elapsed_min + (time.time() - t0) / 60.0, 2)
         ckpt_obj = {
-            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
             "arch_tag": ARCH_TAG, "step": cur_step, "best_val_mel": best_val_mel, "history": history,
             "best_val_infer": best_val_infer, "best_val_infer_mel": best_val_infer_mel, "val_dur_rel": best_val_dur_rel,
             "best_hard_unlocked": best_hard_unlocked,
@@ -4961,31 +5975,63 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         except Exception:
             pass
 
+    _dtw_numba_fn = None
+    try:
+        from numba import njit as _dtw_njit
+        @_dtw_njit(cache=True)
+        def _dtw_dp_numba(cost, bw):
+            F1, F2 = cost.shape[0], cost.shape[1]
+            dp = np.full((F1, F2), np.inf, dtype=np.float64)
+            dp[0, 0] = cost[0, 0]
+            slope = float(F2) / float(max(F1, 1))
+            for i in range(F1):
+                center = int(round(i * slope))
+                j_lo = 0 if center - bw < 0 else center - bw
+                j_hi = F2 if center + bw + 1 > F2 else center + bw + 1
+                for j in range(j_lo, j_hi):
+                    if i == 0 and j == 0:
+                        continue
+                    best = np.inf
+                    if i > 0 and dp[i - 1, j] < best:
+                        best = dp[i - 1, j]
+                    if j > 0 and dp[i, j - 1] < best:
+                        best = dp[i, j - 1]
+                    if i > 0 and j > 0 and dp[i - 1, j - 1] < best:
+                        best = dp[i - 1, j - 1]
+                    dp[i, j] = cost[i, j] + best
+            return dp[F1 - 1, F2 - 1]
+        _dtw_numba_fn = _dtw_dp_numba
+    except Exception:
+        _dtw_numba_fn = None
+
     def _fast_banded_dtw_l1(pred_np: np.ndarray, gt_np: np.ndarray, band: int = 48) -> float:
-        """Sakoe-Chiba 带状动态时间规整 (DTW) Mel L1（a9）：
-        消除全局线性拉伸把 2-3 帧局部时长误差放大成全句错位、反而偏好早期糊谱的选模陷阱。"""
+        """Sakoe-Chiba 带状动态时间规整 (DTW) Mel L1（a9，支持 Numba JIT 加速）。"""
         F1, F2 = pred_np.shape[-1], gt_np.shape[-1]
-        cost = np.abs(pred_np.T[:, None, :] - gt_np.T[None, :, :]).mean(axis=-1)
+        cost = np.abs(pred_np.T[:, None, :] - gt_np.T[None, :, :]).mean(axis=-1).astype(np.float64, copy=False)
         bw = max(band, abs(F1 - F2) + 8)
-        dp = np.full((F1, F2), np.inf, dtype=np.float64)
-        dp[0, 0] = cost[0, 0]
-        slope = float(F2) / float(max(F1, 1))
-        for i in range(F1):
-            center = int(round(i * slope))
-            j_lo = max(0, center - bw)
-            j_hi = min(F2, center + bw + 1)
-            for j in range(j_lo, j_hi):
-                if i == 0 and j == 0:
-                    continue
-                best = np.inf
-                if i > 0 and dp[i - 1, j] < best:
-                    best = dp[i - 1, j]
-                if j > 0 and dp[i, j - 1] < best:
-                    best = dp[i, j - 1]
-                if i > 0 and j > 0 and dp[i - 1, j - 1] < best:
-                    best = dp[i - 1, j - 1]
-                dp[i, j] = cost[i, j] + best
-        return float(dp[F1 - 1, F2 - 1] / max(F1 + F2 - 1, 1) * 1.5)  # 近似步长归一，与全矩阵 DTW 同尺度
+        if _dtw_numba_fn is not None:
+            d_end = float(_dtw_numba_fn(cost, bw))
+        else:
+            dp = np.full((F1, F2), np.inf, dtype=np.float64)
+            dp[0, 0] = cost[0, 0]
+            slope = float(F2) / float(max(F1, 1))
+            for i in range(F1):
+                center = int(round(i * slope))
+                j_lo = max(0, center - bw)
+                j_hi = min(F2, center + bw + 1)
+                for j in range(j_lo, j_hi):
+                    if i == 0 and j == 0:
+                        continue
+                    best = np.inf
+                    if i > 0 and dp[i - 1, j] < best:
+                        best = dp[i - 1, j]
+                    if j > 0 and dp[i, j - 1] < best:
+                        best = dp[i, j - 1]
+                    if i > 0 and j > 0 and dp[i - 1, j - 1] < best:
+                        best = dp[i - 1, j - 1]
+                    dp[i, j] = cost[i, j] + best
+            d_end = float(dp[F1 - 1, F2 - 1])
+        return float(d_end / max(F1 + F2 - 1, 1) * 1.5)  # 近似步长归一，与全矩阵 DTW 同尺度
 
     @torch.no_grad()
     def _infer_mel_l1(vp, vl, vb, vtl, vm, vml):
@@ -5023,49 +6069,81 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
                     dec_drop = CFG["dropout_acoustic"] * (1.0 - min(1.0, max(0.0, (cur_ratio - 0.60) / 0.25)))
                     model.set_decoder_dropout(dec_drop)
 
+                eff_ratio = (0.50 + 0.50 * cur_ratio) if skip_align_warmup else cur_ratio
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
-                    out = model.forward_train(
-                        pids, lids, t_lens, mels, f0s, es, m_lens,
-                        step_ratio=cur_ratio,
-                        boundary_ids=bids, uv_gt=uvs,
-                    )
-                    loss = out["loss"]
-
-                m_adv_val, m_d_val = 0.0, 0.0
-                if use_mel_gan and cur_ratio >= mel_gan_start:
-                    gan_scale = min(1.0, (cur_ratio - mel_gan_start) / 0.15)
-                    mel_mask_b = torch.arange(mels.shape[-1], device=DEVICE)[None, :] < m_lens[:, None]
-                    # 1) Mel 判别器更新步
-                    opt_md.zero_grad(set_to_none=True)
+                try:
                     with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
-                        ro_m, fo_m, _, _ = mel_disc(mels, out["mel_pred"].detach(), mel_mask=mel_mask_b, n_mels_valid=n_mels_valid_disc)
-                        loss_md = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro_m, fo_m))
-                    m_d_val = float(loss_md.item())
-                    scaler_md.scale(loss_md).backward()
-                    scaler_md.unscale_(opt_md)
-                    torch.nn.utils.clip_grad_norm_(mel_disc.parameters(), 1.0)
-                    scaler_md.step(opt_md)
-                    scaler_md.update()
-                    sched_md.step()
+                        out = model.forward_train(
+                            pids, lids, t_lens, mels, f0s, es, m_lens,
+                            step_ratio=eff_ratio,
+                            boundary_ids=bids, uv_gt=uvs,
+                            decoder_fn=_ac_dec_call,
+                        )
+                        loss = out["loss"]
+                except Exception as _e_ac_run:
+                    if _ac_dec_call is None:
+                        raise
+                    print(f"[Warn] 编译版 frame_decoder 调用失败，回退 eager: {type(_e_ac_run).__name__}: {_e_ac_run}", flush=True)
+                    _ac_dec_call = None
+                    with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
+                        out = model.forward_train(
+                            pids, lids, t_lens, mels, f0s, es, m_lens,
+                            step_ratio=eff_ratio,
+                            boundary_ids=bids, uv_gt=uvs,
+                        )
+                        loss = out["loss"]
 
-                    # 2) 生成器对抗锐化 + 特征匹配步（冻结判别器权重，零无用梯度开销）
-                    for _p in mel_disc.parameters():
-                        _p.requires_grad_(False)
-                    try:
-                        with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
-                            _, fo_g, rf_g, ff_g = mel_disc(mels, out["mel_pred"], mel_mask=mel_mask_b, no_grad_real=True, n_mels_valid=n_mels_valid_disc)
-                            loss_m_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo_g)
-                            loss_m_fm = sum(
-                                F.l1_loss(ff.float(), rf.float())
-                                for rf_l, ff_l in zip(rf_g, ff_g)
-                                for rf, ff in zip(rf_l[:-1], ff_l[:-1])
-                            )
-                        m_adv_val = float(loss_m_adv.item())
-                        loss = loss + gan_scale * (CFG["mel_gan_adv_weight"] * loss_m_adv + CFG["mel_gan_fm_weight"] * loss_m_fm)
-                    finally:
-                        for _p in mel_disc.parameters():
-                            _p.requires_grad_(True)
+                loss_md_t = None
+                if use_mel_gan and eff_ratio >= mel_gan_start:
+                    do_md_d = (step % md_every) == 0
+                    do_md_g = (step % md_g_every) == 0
+                    gan_scale = min(1.0, (eff_ratio - mel_gan_start) / 0.15)
+                    if md_reset_step >= 0:
+                        _since_rst = step - md_reset_step
+                        if _since_rst < 400:
+                            do_md_g = False
+                        else:
+                            gan_scale *= min(1.0, float(_since_rst - 400) / 1600.0)
+                    if do_md_d or do_md_g:
+                        mel_mask_b = torch.arange(mels.shape[-1], device=DEVICE)[None, :] < m_lens[:, None]
+                        # 判别器输入已按固定帧桶补零（形状有限）：仅在判别器 D/G 两段内开启 cudnn 自动选算法，每桶只付一次搜索；
+                        # 外层 try/finally 保证第 1 步异常时也必恢复全局设置，避免泄漏到后续变长生成器卷积。
+                        _cudnn_bench_prev = torch.backends.cudnn.benchmark
+                        torch.backends.cudnn.benchmark = True
+                        try:
+                            # 1) Mel 判别器更新步（默认每 disc_update_every=2 步更新一次，减少算力并防止 D 过强；推迟 .item() 至日志步避免每步排空 GPU 流水线）
+                            if do_md_d:
+                                opt_md.zero_grad(set_to_none=True)
+                                with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
+                                    ro_m, fo_m, _, _ = mel_disc(mels, out["mel_pred"].detach(), mel_mask=mel_mask_b, n_mels_valid=n_mels_valid_disc)
+                                    loss_md = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro_m, fo_m))
+                                loss_md_t = loss_md.detach()
+                                scaler_md.scale(loss_md).backward()
+                                scaler_md.unscale_(opt_md)
+                                torch.nn.utils.clip_grad_norm_(mel_disc.parameters(), 1.0)
+                                scaler_md.step(opt_md)
+                                scaler_md.update()
+                                sched_md.step()
+
+                            # 2) 生成器对抗锐化 + 特征匹配步（Lazy G：默认每 md_g_every=2 步执行一次并按步距缩放权重，保持期望梯度一致且减半 G 侧 2D Conv 开销）
+                            if do_md_g:
+                                for _p in mel_disc.parameters():
+                                    _p.requires_grad_(False)
+                                try:
+                                    with torch.amp.autocast("cuda", dtype=AMP_DTYPE, enabled=(DEVICE.type == "cuda")):
+                                        _, fo_g, rf_g, ff_g = mel_disc(mels, out["mel_pred"], mel_mask=mel_mask_b, no_grad_real=True, n_mels_valid=n_mels_valid_disc)
+                                        loss_m_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo_g)
+                                        loss_m_fm = sum(
+                                            F.l1_loss(ff.float(), rf.float())
+                                            for rf_l, ff_l in zip(rf_g, ff_g)
+                                            for rf, ff in zip(rf_l[:-1], ff_l[:-1])
+                                        )
+                                    loss = loss + (gan_scale * float(md_g_every)) * (CFG["mel_gan_adv_weight"] * loss_m_adv + CFG["mel_gan_fm_weight"] * loss_m_fm)
+                                finally:
+                                    for _p in mel_disc.parameters():
+                                        _p.requires_grad_(True)
+                        finally:
+                            torch.backends.cudnn.benchmark = _cudnn_bench_prev
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -5076,7 +6154,10 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
 
                 step += 1
                 pbar.update(1)
+                if loss_md_t is not None:
+                    _last_md_t = loss_md_t
                 if step % 100 == 0:
+                    m_d_val = float(_last_md_t.item()) if _last_md_t is not None else 0.0
                     pbar.set_postfix(
                         loss=f"{loss.item():.3f}", mel=f"{out['mel'].item():.3f}",
                         shp=f"{out['sharp_ratio'].item():.2f}", aln=f"{out['align'].item():.3f}",
@@ -5153,7 +6234,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
                         best_val_infer, best_val_mel = v_infer_score, v_mel
                         best_val_infer_mel, best_val_dur_rel = v_infer_mel, v_dur_rel
                         best_payload = {
-                            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+                            "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
                             "arch_tag": ARCH_TAG, "step": step, "best_val_mel": best_val_mel,
                             "best_val_infer": best_val_infer, "best_val_infer_mel": best_val_infer_mel, "val_dur_rel": best_val_dur_rel,
                             "select_metric": "val_infer_dtw_mel + 0.5*val_dur_rel + 0.25*val_f0 (hard_align_gated)",
@@ -5185,7 +6266,7 @@ def train_one_model(exp_name: str, backbone_type: str, lookahead: int):
         model.load_state_dict(ckpt["model"])
         if not storage_best.exists():
             best_payload = {
-                "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead,
+                "exp_name": exp_name, "backbone_type": backbone_type, "lookahead": lookahead, "first_lookahead": model.first_lookahead, "num_sinks": model.num_sinks, "use_xsa": model.use_xsa,
                 "arch_tag": ARCH_TAG, "step": step, "best_val_mel": last_val["mel"],
                 "best_val_infer": last_val["infer_score"], "best_val_infer_mel": last_val["infer_mel"], "val_dur_rel": last_val["dur_rel"],
                 "select_metric": "val_infer_dtw_mel + 0.5*val_dur_rel + 0.25*val_f0 (hard_align_gated)",
@@ -5246,7 +6327,7 @@ def build_gta_mel_cache(acoustic_model: AetherAcousticModel, entries: list, gta_
 
     print(f"[GTA Export] 正在用主力声学模型导出 {len(entries)} 条帧对齐 GTA 预测谱供声码器 Stage 2 闭环精调...", flush=True)
     acoustic_model.eval()
-    gta_bs = min(64, max(16, CFG["batch_size"] * 2))
+    gta_bs = fit_batch_size(0.023, 0.12, GTA_BS_MAX, "GTA 导出（纯推理）") if torch.cuda.is_available() else max(1, min(16, CFG["batch_size"]))
     gta_loader = DataLoader(
         AcousticDataset(entries),
         batch_size=gta_bs, shuffle=False,
@@ -5279,30 +6360,32 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         n_mels=CFG["n_mels"], dim=CFG["vocoder_dim"], n_fft=CFG["n_fft"], hop_length=CFG["hop_length"],
         lookahead=CFG["vocoder_lookahead"], sample_rate=CFG["sample_rate"],
         n_harmonics=CFG["vocoder_n_harmonics"], use_chirp=CFG["vocoder_chirp"],
+        osc_mode=CFG.get("vocoder_osc_mode", "closed_form"),
+        head_mode=CFG.get("vocoder_head_mode", "free_a11"),
+        ffn_mult=CFG.get("vocoder_ffn_mult", 3.0),
     ).to(DEVICE)
     voc.set_mel_stats(STATS["mel_mean"], STATS["mel_std"])
 
+    _voc_init_src = CFG.get("vocoder_init_from", "")
+    _voc_warm_started = False
+    if _voc_init_src and Path(_voc_init_src).exists() and not (VOC_STORAGE_DIR / "latest.pt").exists():
+        _vraw = torch.load(_voc_init_src, map_location=DEVICE, weights_only=False)
+        _vsd = _vraw["voc"] if isinstance(_vraw, dict) and "voc" in _vraw else _vraw
+        # 保留当前新模型的 a11.2 tilt_bounds（微调目的是适配新边界），仅载入匹配形状的其余权重
+        _cur_sd = voc.state_dict()
+        _vcompat = {k: v for k, v in _vsd.items() if k in _cur_sd and k != "harm_source.tilt_bounds" and tuple(v.shape) == tuple(_cur_sd[k].shape)}
+        _vmiss, _ = voc.load_state_dict(_vcompat, strict=False)
+        voc.set_mel_stats(STATS["mel_mean"], STATS["mel_std"])
+        _voc_warm_started = True
+        print(f"[Warm-Start] 声码器已从 {_voc_init_src} 热启载入 {len(_vcompat)}/{len(_cur_sd)} 组权重 (保留新 tilt_bounds, 跳过 {len(_vmiss)} 组)", flush=True)
+
+    _voc_lr_eff = float(CFG["lr_vocoder"])
+    if _voc_warm_started and not os.environ.get("AETHER_LR_VOCODER", "").strip():
+        _voc_lr_eff = 5e-5
+        print(f"[Warm-Start] 未显式指定 --vocoder-lr，自动降为微调学习率 {_voc_lr_eff:g}", flush=True)
     disc = LiteVocoderDiscriminator().to(DEVICE)
-    opt_g = torch.optim.AdamW(voc.parameters(), lr=CFG["lr_vocoder"], betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=CFG["lr_vocoder"], betas=(0.8, 0.99))
-
-    s1_steps = CFG["vocoder_stage1_steps"]
-    s2_steps = CFG["vocoder_stage2_steps"]
-    total_steps = s1_steps + s2_steps
-
-    voc_warmup = min(500, max(100, total_steps // 20))
-    def _voc_lr_lambda(s):
-        if s < voc_warmup:
-            return float(s + 1) / float(voc_warmup)
-        prog = float(s - voc_warmup) / float(max(1, total_steps - voc_warmup))
-        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
-
-    def _disc_lr_lambda(s):
-        prog = float(s) / float(max(1, s2_steps))
-        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
-
-    sched_g = torch.optim.lr_scheduler.LambdaLR(opt_g, _voc_lr_lambda)
-    sched_d = torch.optim.lr_scheduler.LambdaLR(opt_d, _disc_lr_lambda)
+    opt_g = _make_adamw(voc.parameters(), lr=_voc_lr_eff, betas=(0.8, 0.99))
+    opt_d = _make_adamw(disc.parameters(), lr=_voc_lr_eff, betas=(0.8, 0.99))
 
     final_storage = VOC_STORAGE_DIR / "final.pt"
     latest_storage = VOC_STORAGE_DIR / "latest.pt"
@@ -5314,8 +6397,61 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     if SKIP_IF_DONE and done_storage.exists() and final_storage.exists():
         print(f"[Resume Done] 直接加载已完结谐波源因果声码器: {final_storage}")
         voc.load_state_dict(torch.load(final_storage, map_location=DEVICE, weights_only=True))
-        save_progress_status("vocoder", {"status": "done_cached", "step": total_steps, "total_steps": total_steps})
+        _done_steps = CFG["vocoder_stage1_steps"] + CFG["vocoder_stage2_steps"]
+        save_progress_status("vocoder", {"status": "done_cached", "step": _done_steps, "total_steps": _done_steps})
         return voc.eval()
+
+    # 若存在未完结断点，先读取一次并在未显式指定 --vocoder-batch-size 时锁定断点原 voc_bs，防止显存波动改变总步数与 LR/GTA 日程
+    _voc_resume_ckpt = None
+    _voc_resume_bs = 0
+    _voc_resume_s1_bs = 0
+    if latest_storage.exists():
+        print(f"[Mid-Run Resume] 检测到未完结声码器断点，正在恢复: {latest_storage}")
+        _voc_resume_ckpt = torch.load(latest_storage, map_location=DEVICE, weights_only=False)
+        _voc_resume_bs = int(_voc_resume_ckpt.get("voc_bs", 0) or 0)
+        _voc_resume_s1_bs = int(_voc_resume_ckpt.get("voc_s1_bs", 0) or 0) or _voc_resume_bs
+
+    # 声码器 batch：--vocoder-batch-size 覆写 > 断点锁定 voc_bs > 按显存自动（计入多模型模式下已驻留显存）
+    _voc_bs_override = int(CFG.get("vocoder_batch_size", 0) or 0)
+    if _voc_bs_override and _voc_resume_bs and _voc_bs_override != _voc_resume_bs:
+        print(f"  [Warn] 显式指定 voc_bs={_voc_bs_override} 与断点记录 voc_bs={_voc_resume_bs} 不一致，总步数与 LR/GTA 日程将发生变化！", flush=True)
+    elif (not _voc_bs_override) and _voc_resume_bs > 0:
+        print(f"[Batch Plan] 锁定未完结声码器断点 voc_bs={_voc_resume_bs} 以保持总步数与 LR/GTA 日程一致", flush=True)
+    _voc_bs_req = _voc_bs_override or _voc_resume_bs
+    _voc_live_extra_gib = max(0.0, torch.cuda.memory_allocated() / 2**30 - 0.15) if torch.cuda.is_available() else 0.0
+    voc_bs = fit_batch_size(0.154, _voc_live_extra_gib, VOCODER_BS_MAX, "声码器训练（分段定长）", _voc_bs_req) if torch.cuda.is_available() else (_voc_bs_req or 8)
+    # 样本预算恒定：步数与 batch 成反比（基准为 bs=8 时 profile 设定的 Stage1/Stage2 步数）。
+    # 大 batch 不放大训练样本量与墙钟时间，并与 bs=8 训出的历史结果（a10 / a11 首轮）保持同一样本口径；
+    # 学习率日程与 GTA 切入点均由缩放后的步数推导。
+    _voc_s1_override = int(CFG.get("vocoder_s1_batch_size", 0) or 0)
+    if _voc_s1_override > 0:
+        voc_s1_bs = _voc_s1_override
+    elif _voc_resume_s1_bs > 0:
+        voc_s1_bs = _voc_resume_s1_bs
+    else:
+        voc_s1_bs = max(voc_bs, 32) if (torch.cuda.is_available() and GPU_MEM_GB >= 6.0) else voc_bs
+    voc_s1_bs = min(voc_s1_bs, max(voc_bs, len(DATASET_META["train"])))
+    _s1_cfg_steps = 0 if (_voc_warm_started and not os.environ.get("AETHER_VOCODER_S1_STEPS", "").strip()) else int(CFG["vocoder_stage1_steps"])
+    s1_steps = 0 if _s1_cfg_steps <= 0 else max(1, round(_s1_cfg_steps * (8.0 / float(voc_s1_bs))))
+    s2_steps = 0 if int(CFG["vocoder_stage2_steps"]) <= 0 else max(1, round(CFG["vocoder_stage2_steps"] * (8.0 / float(voc_bs))))
+    total_steps = max(1, s1_steps + s2_steps)
+
+    # 按 Stage 1 步数等比缩放 warmup（约占 Stage 1 的 6.25%，bs=8 时仍为 500 步，大 bs 下不挤压 Stage 1）
+    voc_warmup = min(500, max(50, s1_steps // 16))
+    def _voc_lr_lambda(s):
+        if s < voc_warmup:
+            return float(s + 1) / float(voc_warmup)
+        prog = float(s - voc_warmup) / float(max(1, total_steps - voc_warmup))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    voc_disc_every = max(1, int(CFG.get("disc_update_every", 2)))
+    s2_d_steps = max(1, (s2_steps + voc_disc_every - 1) // voc_disc_every)
+    def _disc_lr_lambda(s):
+        prog = float(s) / float(s2_d_steps)
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    sched_g = torch.optim.lr_scheduler.LambdaLR(opt_g, _voc_lr_lambda)
+    sched_d = torch.optim.lr_scheduler.LambdaLR(opt_d, _disc_lr_lambda)
 
     # Ampere+/4090 用原生 BF16，T4/V100 (sm_75/70) 强制走原生 FP16 Tensor Core + 独立双 GradScaler（规避 PyTorch 2.5+ 慢速软件模拟 BF16）
     voc_amp_enabled = (DEVICE.type == "cuda")
@@ -5325,10 +6461,21 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     scaler_d = torch.amp.GradScaler("cuda", enabled=use_voc_fp16)
 
     step = 0
-    if latest_storage.exists():
-        print(f"[Mid-Run Resume] 检测到未完结声码器断点，正在恢复: {latest_storage}")
-        ckpt = torch.load(latest_storage, map_location=DEVICE, weights_only=False)
+    voc_ema_decay = float(CFG.get("vocoder_ema_decay", 0.999))
+    # 按 batch_size 折算等效 EMA 衰减系数，确保恒定样本预算下不同 voc_bs 拥有相同的平滑窗口，且仅追踪可训练参数（绝不截断 float64/FP16 缓冲）
+    voc_ema_decay_eff = (voc_ema_decay ** (float(voc_bs) / 8.0)) if voc_ema_decay > 0.0 else 0.0
+    _voc_param_items = [(k, p) for k, p in voc.named_parameters()]
+    _voc_param_names = [k for k, _ in _voc_param_items]
+    _voc_param_tensors = [p for _, p in _voc_param_items]
+    voc_ema = None
+    if _voc_resume_ckpt is not None:
+        ckpt = _voc_resume_ckpt
         voc.load_state_dict(ckpt["voc"])
+        if "voc_ema" in ckpt and ckpt["voc_ema"] is not None:
+            _raw_ema = ckpt["voc_ema"]
+            if all(k in _raw_ema for k in _voc_param_names):
+                voc_ema = {k: _raw_ema[k].to(DEVICE, dtype=torch.float32) for k in _voc_param_names}
+                _voc_ema_list = [voc_ema[k] for k in _voc_param_names]
         opt_g.load_state_dict(ckpt["opt_g"])
         step = int(ckpt["step"])
         if "sched_g" in ckpt:
@@ -5344,10 +6491,11 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                 scaler_d.load_state_dict(ckpt["scaler_d"])
         except RuntimeError as _e_disc:
             print(f"  [Warn] 判别器结构已升级为轻量化 Vocos MRD，跳过旧 disc 权重并重新初始化判别器（生成器与步数完整保留）: {_e_disc}")
+        _voc_resume_ckpt = None
         print(f"  -> 从 step={step}/{total_steps} 无缝继续训练！")
 
     gta_dir = None
-    gta_prob = float(CFG.get("vocoder_gta_prob", 0.35))
+    gta_prob = float(CFG.get("vocoder_gta_prob", 0.25))
     # 声学对齐健康门控：若主力声学模型发生 dur==1 > 35% 坍缩，自动禁用 GTA 混合以防糊谱污染声码器
     _primary_name = EXPERIMENTS[0][0] if EXPERIMENTS else "E3_chunk_attn_C4_L8"
     _primary_hist = TRAIN_HISTORIES.get(_primary_name) or TRAIN_HISTORIES.get("E3_chunk_attn_C4_L8") or (next(iter(TRAIN_HISTORIES.values())) if TRAIN_HISTORIES else {})
@@ -5358,25 +6506,84 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
     if primary_acoustic_model is not None and gta_prob > 0.0 and s2_steps > 0:
         _gta_tag = "gta_mels" if _primary_name == "E3_chunk_attn_C4_L8" else f"gta_mels_{_primary_name}"
         gta_dir = build_gta_mel_cache(primary_acoustic_model, DATASET_META["train"], VOC_LOCAL_DIR / _gta_tag)
-    # a9: Stage 2 前 75% 用 100% 纯真声 Mel 锁死自然谐波与连续相位，仅在末 25% 低 LR 阶段混入 GT-F0 对齐 GTA 温和精调
-    gta_start_step = s1_steps + int(s2_steps * 0.75) if gta_dir is not None else total_steps + 1
+    # a11.1: Stage 2 前 75% 用 100% 纯真声 Mel 锁死自然谐波与连续相位，仅在末 25% 低 LR 温和混入 GT-F0 对齐 GTA 适应预测谱纹理
+    gta_start_ratio = float(CFG.get("vocoder_gta_start_ratio", 0.75))
+    gta_start_step = s1_steps + int(s2_steps * gta_start_ratio) if gta_dir is not None else total_steps + 1
 
     voc_seg_frames = 64  # 16,384 采样点 (~0.68s)，与官方 Vocos 24kHz 一致，兼顾低频覆盖与 T4/4090 训练吞吐
-    voc_bs = 24 if GPU_MEM_GB >= 22 else (16 if GPU_MEM_GB >= 14 else 8)
     drop_l = len(DATASET_META["train"]) >= voc_bs
+    drop_l_s1 = len(DATASET_META["train"]) >= voc_s1_bs
+    _voc_nw = CFG["num_workers"]
+    _use_voc_ram = bool(CFG.get("ram_cache", True)) and (len(DATASET_META["train"]) <= 15000) and (os.name != "nt" or _voc_nw == 0)
+    _voc_shared_cache = preload_vocoder_ram_cache(DATASET_META["train"]) if _use_voc_ram else None
     voc_loader_s1 = DataLoader(
-        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=None, gta_prob=0.0),
-        batch_size=voc_bs, shuffle=True, num_workers=CFG["num_workers"],
+        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=None, gta_prob=0.0, shared_cache=_voc_shared_cache),
+        batch_size=voc_s1_bs, shuffle=True, num_workers=_voc_nw,
+        pin_memory=torch.cuda.is_available(), drop_last=drop_l_s1,
+        persistent_workers=(_voc_nw > 0), **({"prefetch_factor": 4} if _voc_nw > 0 else {}),
+    )
+    voc_loader_s2_nogta = voc_loader_s1 if voc_s1_bs == voc_bs else DataLoader(
+        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=None, gta_prob=0.0, shared_cache=_voc_shared_cache),
+        batch_size=voc_bs, shuffle=True, num_workers=_voc_nw,
         pin_memory=torch.cuda.is_available(), drop_last=drop_l,
+        persistent_workers=(_voc_nw > 0), **({"prefetch_factor": 4} if _voc_nw > 0 else {}),
     )
     voc_loader_s2 = DataLoader(
-        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=gta_dir, gta_prob=gta_prob),
-        batch_size=voc_bs, shuffle=True, num_workers=CFG["num_workers"],
+        VocoderDataset(DATASET_META["train"], seg_frames=voc_seg_frames, gta_dir=gta_dir, gta_prob=gta_prob, shared_cache=_voc_shared_cache),
+        batch_size=voc_bs, shuffle=True, num_workers=_voc_nw,
         pin_memory=torch.cuda.is_available(), drop_last=drop_l,
+        persistent_workers=(_voc_nw > 0), **({"prefetch_factor": 4} if _voc_nw > 0 else {}),
     )
     mel_gpu = VocosCompatibleMel(CFG["sample_rate"], CFG["n_fft"], CFG["hop_length"], CFG["n_mels"]).to(DEVICE)
     amp_tag = ("bf16" if voc_amp_dtype == torch.bfloat16 else "fp16+GradScaler") if voc_amp_enabled else "fp32"
-    print(f"[Vocoder Config] bs={voc_bs} | seg_frames={voc_seg_frames} ({voc_seg_frames * CFG['hop_length']} samples) | amp={amp_tag} | Stage1={s1_steps}, Stage2={s2_steps} (GTA@{gta_start_step}, p={gta_prob:.2f})", flush=True)
+    print(f"[Vocoder Config] s1_bs={voc_s1_bs}, bs={voc_bs} | seg_frames={voc_seg_frames} ({voc_seg_frames * CFG['hop_length']} samples) | amp={amp_tag} | Stage1={s1_steps}, Stage2={s2_steps} (GTA@{gta_start_step}, p={gta_prob:.2f}) | disc_every={voc_disc_every} | ema={voc_ema_decay}", flush=True)
+
+    # 默认开启：声码器纯实数 ConvNeXt 主干 (blocks + norm_out) 走 torch.compile(default / Triton 算子融合)，避开 rfft/irfft 复数算子
+    # 且不使用 CUDA Graph，避免与 Stage 2 判别器 CUDA Graph 静态输出池冲突；不改动 voc.state_dict() 键名，失败自动回退 eager。
+    class _VocBackboneView(nn.Module):
+        def __init__(self, blocks, norm_out):
+            super().__init__()
+            self.blocks = blocks
+            self.norm_out = norm_out
+        def forward(self, h):
+            for blk in self.blocks:
+                h = blk(h)
+            return self.norm_out(h)
+
+    _bb_view = _VocBackboneView(voc.blocks, voc.norm_out)
+    _bb_call = None
+    if bool(CFG.get("vocoder_compile_backbone", True)) and DEVICE.type == "cuda":
+        try:
+            _bb_call = torch.compile(_bb_view, mode="default")
+            print("[Vocoder] ConvNeXt 纯实数主干已默认启用 torch.compile(default / Triton 融合)", flush=True)
+        except Exception as _e_bb:
+            print(f"[Warn] 声码器主干 torch.compile 不可用，回退 eager: {_e_bb}", flush=True)
+            _bb_call = None
+
+    # 默认开启：Stage 2 判别器前向走 torch.compile(reduce-overhead / CUDA Graph)。判别器输入形状静态（bs x seg_frames 固定），
+    # CUDA Graph 把成串 2D 小卷积合并为一次重放，消除逐算子 CPU 发射开销；编译或调用失败自动回退 eager。
+    _disc_call = disc
+    if bool(CFG.get("vocoder_compile_disc", True)) and DEVICE.type == "cuda":
+        try:
+            _disc_call = torch.compile(disc, mode="reduce-overhead")
+            print("[Vocoder] 判别器前向已启用 torch.compile(reduce-overhead / CUDA Graph)，首个 GAN 步将触发编译（约 1 分钟）", flush=True)
+        except Exception as _e_comp:
+            print(f"[Warn] 判别器 torch.compile 不可用，回退 eager: {_e_comp}", flush=True)
+            _disc_call = disc
+
+    _cg_mark_step = getattr(getattr(torch, "compiler", None), "cudagraph_mark_step_begin", None)
+
+    def _disc_forward(*args, **kwargs):
+        nonlocal _disc_call
+        if _disc_call is not disc:
+            try:
+                if _cg_mark_step is not None:
+                    _cg_mark_step()
+                return _disc_call(*args, **kwargs)
+            except Exception as _e_cgraph:
+                print(f"[Warn] 编译版判别器调用失败，回退 eager: {type(_e_cgraph).__name__}: {_e_cgraph}", flush=True)
+                _disc_call = disc
+        return disc(*args, **kwargs)
 
     voc_hist_storage = VOC_STORAGE_DIR / "history.json"
     voc_hist_local = VOC_LOCAL_DIR / "history.json"
@@ -5391,7 +6598,9 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         nonlocal last_backup_t
         payload = {
             "step": cur_step, "arch_tag": ARCH_TAG,
+            "voc_bs": voc_bs, "voc_s1_bs": voc_s1_bs, "s1_steps": s1_steps, "s2_steps": s2_steps,
             "voc": voc.state_dict(), "disc": disc.state_dict(),
+            "voc_ema": ({k: v.cpu() for k, v in voc_ema.items()} if voc_ema is not None else None),
             "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(),
             "sched_g": sched_g.state_dict(), "sched_d": sched_d.state_dict(),
             "scaler_g": scaler_g.state_dict(), "scaler_d": scaler_d.state_dict(),
@@ -5401,6 +6610,12 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         atomic_write_text(json.dumps(voc_history, indent=2), voc_hist_local)
         sync_file_to_storage(voc_hist_local, voc_hist_storage)
         if is_final:
+            if voc_ema is not None:
+                with torch.no_grad():
+                    for k, p in _voc_param_items:
+                        if k in voc_ema:
+                            p.copy_(voc_ema[k].to(dtype=p.dtype))
+                print(f"[Vocoder EMA] 已加载 Stage 2 EMA 平滑参数权重 (eff_decay={voc_ema_decay_eff:.5f}) 作为最终推理与导出权重（所有缓冲原样保留）", flush=True)
             atomic_torch_save(voc.state_dict(), final_local)
             sync_file_to_storage(final_local, final_storage)
             try:
@@ -5416,15 +6631,18 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
         save_progress_status("vocoder", {"status": "done" if is_final else "running", "step": cur_step, "total_steps": total_steps})
         last_backup_t = time.time()
 
+    last_loss_d_val = 0.0
     try:
         while step < total_steps:
             use_gta_now = (gta_dir is not None) and (step >= gta_start_step)
-            cur_loader = voc_loader_s2 if use_gta_now else voc_loader_s1
+            cur_loader = voc_loader_s1 if step < s1_steps else (voc_loader_s2 if use_gta_now else voc_loader_s2_nogta)
             for mel_seg, f0_seg, uv_seg, wav_gt in cur_loader:
                 if step >= total_steps:
                     break
-                # 跨越 gta_start_step 边界时立即跳出切换到带 GTA 混合的 voc_loader_s2
-                if (cur_loader is voc_loader_s1) and (gta_dir is not None) and (step >= gta_start_step):
+                # 跨越 Stage 1 -> Stage 2 或非 GTA -> GTA 边界时立即跳出切换对应 batch/数据集 loader
+                if (cur_loader is voc_loader_s1) and (step >= s1_steps) and (voc_s1_bs != voc_bs):
+                    break
+                if (cur_loader is not voc_loader_s2) and (gta_dir is not None) and (step >= gta_start_step):
                     break
 
                 mel_seg = mel_seg.to(DEVICE, non_blocking=True)
@@ -5442,73 +6660,167 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                     p_gt_f0 = max(0.0, 0.40 * (1.0 - s2_prog / 0.50))
                 use_gt_f0 = (p_gt_f0 > 0.0 and random.random() < p_gt_f0)
 
-                with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
-                    wav_pred, vf0_pred, vuv_logit, head_aux = voc.forward_with_aux(
+                def _voc_fwd():
+                    nonlocal _bb_call
+                    if _bb_call is not None:
+                        try:
+                            return voc.forward_with_aux(
+                                mel_seg,
+                                f0_override=(f0_seg if use_gt_f0 else None),
+                                uv_override=(uv_seg if use_gt_f0 else None),
+                                return_head_aux=True,
+                                blocks_fn=_bb_call,
+                            )
+                        except Exception as _e_bb_run:
+                            print(f"[Warn] 编译版声码器主干调用失败，回退 eager: {type(_e_bb_run).__name__}: {_e_bb_run}", flush=True)
+                            _bb_call = None
+                    return voc.forward_with_aux(
                         mel_seg,
                         f0_override=(f0_seg if use_gt_f0 else None),
                         uv_override=(uv_seg if use_gt_f0 else None),
                         return_head_aux=True,
                     )
+                with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
+                    wav_pred, vf0_pred, vuv_logit, head_aux = _voc_fwd()
                 L_min = min(wav_pred.shape[-1], wav_gt.shape[-1])
                 wav_pred, wav_gt = wav_pred[:, :L_min], wav_gt[:, :L_min]
+                # a11: 裁去切片两端各 n_fft//2 (512 采样) 缺 OLA 上下文的边缘帧，并对双方做对称去直流防判别器极低频作弊
+                _edge_trim = CFG["n_fft"] // 2
+                if L_min > 2 * _edge_trim + 2048:
+                    wav_pred_c = wav_pred[:, _edge_trim : L_min - _edge_trim]
+                    wav_gt_c = wav_gt[:, _edge_trim : L_min - _edge_trim]
+                else:
+                    wav_pred_c, wav_gt_c = wav_pred, wav_gt
+                wav_pred_dc = wav_pred_c - wav_pred_c.mean(dim=-1, keepdim=True)
+                wav_gt_dc = wav_gt_c - wav_gt_c.mean(dim=-1, keepdim=True)
 
-                loss_d_val = 0.0
-                if in_gan:
+                loss_d_val = last_loss_d_val if in_gan else 0.0
+                if in_gan and ((step - s1_steps) % voc_disc_every == 0):
                     opt_d.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
-                        ro, fo, _, _ = disc(wav_gt, wav_pred.detach())
+                        ro, fo, _, _ = _disc_forward(wav_gt_dc, wav_pred_dc.detach())
                         loss_d = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro, fo))
                     loss_d_val = float(loss_d.item())
-                    scaler_d.scale(loss_d).backward()
-                    scaler_d.unscale_(opt_d)
-                    torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
-                    scaler_d.step(opt_d)
-                    scaler_d.update()
+                    last_loss_d_val = loss_d_val
+                    loss_d_mean = loss_d_val / float(max(1, len(ro)))
+                    # a11.1 判别器坍缩护栏：按单判别器均值 (LSGAN 平衡点=0.50，健康区 0.40–0.48) 判断，
+                    # 仅当单判别器均值 < 0.25（8 判别器总和 < 2.0，过度压制生成器）时暂缓本次 D 更新
+                    if loss_d_mean >= 0.25:
+                        try:
+                            scaler_d.scale(loss_d).backward()
+                        except RuntimeError as _e_dbw:
+                            if _disc_call is disc:
+                                raise
+                            print(f"[Warn] 编译版判别器 D-backward 失败，回退 eager 重算本步: {_e_dbw}", flush=True)
+                            _disc_call = disc
+                            opt_d.zero_grad(set_to_none=True)
+                            with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
+                                ro, fo, _, _ = disc(wav_gt_dc, wav_pred_dc.detach())
+                                loss_d = sum(torch.mean((r.float() - 1.0) ** 2) + torch.mean(f.float() ** 2) for r, f in zip(ro, fo))
+                            scaler_d.scale(loss_d).backward()
+                        scaler_d.unscale_(opt_d)
+                        torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
+                        scaler_d.step(opt_d)
+                        scaler_d.update()
+                    else:
+                        # 跳过 D-backward 时立即释放计算图引用，避免 CUDA Graph 静态输出池跨步滞留
+                        del ro, fo, loss_d
                     sched_d.step()
 
                 opt_g.zero_grad(set_to_none=True)
-                loss_stft = multi_res_stft_loss(wav_pred, wav_gt)
-                loss_phase = multi_res_phase_loss(wav_pred, wav_gt)
-                loss_mel = F.l1_loss(mel_gpu(wav_pred), mel_gpu(wav_gt))
+                loss_stft = multi_res_stft_loss(wav_pred_c, wav_gt_c)
+                loss_phase = multi_res_phase_loss(wav_pred_c, wav_gt_c)
+                loss_mel = F.l1_loss(mel_gpu(wav_pred_c), mel_gpu(wav_gt_c))
+                # a11 Log-RMS 响度锚定：抑制 GAN 过驱动削波，保持与真声一致的动态响度
+                _rms_p = torch.sqrt(wav_pred_dc.float().square().mean(dim=-1) + 1e-6)
+                _rms_g = torch.sqrt(wav_gt_dc.float().square().mean(dim=-1) + 1e-6)
+                loss_rms = F.l1_loss(torch.log(_rms_p), torch.log(_rms_g))
                 # 独立监督谐波源的基频与清浊音头（_oscillate 已截断反向梯度，pitch_out 纯由本项精准锁频）
                 v_mask = uv_seg > 0.5
                 loss_vf0 = (F.l1_loss(vf0_pred.float(), f0_seg.float(), reduction="none") * v_mask).sum() / v_mask.sum().clamp(min=1)
                 loss_vuv = F.binary_cross_entropy_with_logits(vuv_logit.float(), uv_seg.float())
                 loss_pitch_osc = 3.0 * loss_vf0 + 1.0 * loss_vuv
-                # a10 声码器头物理正则：约束声道滤波相位 p_h 慢变 + 抑制低相干噪声分支入侵 0-1.5 kHz 浊音区
+                # a11 声码器头物理正则：约束声道滤波相位 p_h 慢变 + 残差相位锚定 + 浊音低频噪声保护
                 loss_ph_smooth, loss_noise_prior = vocoder_head_reg_loss(
                     head_aux, uv_seg, n_fft=CFG["n_fft"], sample_rate=CFG["sample_rate"]
                 )
 
-                loss_adv_val = 0.0
+                loss_adv_val, loss_adv_t = 0.0, None
                 if in_gan:
                     # G-step 临时冻结判别器参数 + real 分支关梯度，跳过无用的判别器权重梯度 dw 与 real 激活图分配（数学 100% 等价）
                     for _p in disc.parameters():
                         _p.requires_grad_(False)
                     try:
                         with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
-                            _, fo, rfmaps, ffmaps = disc(wav_gt, wav_pred, no_grad_real=True)
+                            _, fo, rfmaps, ffmaps = _disc_forward(wav_gt_dc, wav_pred_dc, no_grad_real=True)
                             loss_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo)
                             loss_fm = sum(
                                 F.l1_loss(ff.float(), rf.float())
                                 for rf_l, ff_l in zip(rfmaps, ffmaps)
                                 for rf, ff in zip(rf_l[:-1], ff_l[:-1])
                             )
-                        loss_adv_val = float(loss_adv.item())
-                        # a10 Stage 2: Mel L1 (35.0) + 强化多分辨率相位损失 (3.0) + 双分支头平滑/防入侵正则 + 3 通道复数差分 MRD/MPD
+                        loss_adv_t = loss_adv  # 仅日志用：.item() 同步推迟到每 1000 步记录点，避免每步排空 GPU 流水线
+                        # a11 Stage 2: Mel L1 (35.0) + 多分辨率相位 (3.0) + Log-RMS 响度锚定 + 双分支物理正则 + 3 通道 MRD/MPD
                         loss_g = (
                             1.0 * loss_stft + 35.0 * loss_mel + 3.0 * loss_phase
+                            + float(CFG.get("vocoder_rms_weight", 0.2)) * loss_rms
                             + 0.15 * loss_ph_smooth + 0.05 * loss_noise_prior
                             + loss_adv + 2.0 * loss_fm + 1.0 * loss_pitch_osc
                         )
-                        scaler_g.scale(loss_g).backward()
+                        try:
+                            scaler_g.scale(loss_g).backward()
+                        except RuntimeError as _e_gbw:
+                            if _disc_call is disc:
+                                raise
+                            print(f"[Warn] 编译版判别器 G-backward 失败，回退 eager 重算本步: {_e_gbw}", flush=True)
+                            _disc_call = disc
+                            opt_g.zero_grad(set_to_none=True)
+                            # 重新构建生成器计算图后走 eager 判别器反向，避免原计算图已被部分释放触发二次 backward 异常
+                            with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
+                                wav_pred, vf0_pred, vuv_logit, head_aux = voc.forward_with_aux(
+                                    mel_seg,
+                                    f0_override=(f0_seg if use_gt_f0 else None),
+                                    uv_override=(uv_seg if use_gt_f0 else None),
+                                    return_head_aux=True,
+                                )
+                            wav_pred = wav_pred[:, :L_min]
+                            wav_pred_c = wav_pred[:, _edge_trim : L_min - _edge_trim] if L_min > 2 * _edge_trim + 2048 else wav_pred
+                            wav_pred_dc = wav_pred_c - wav_pred_c.mean(dim=-1, keepdim=True)
+                            loss_stft = multi_res_stft_loss(wav_pred_c, wav_gt_c)
+                            loss_phase = multi_res_phase_loss(wav_pred_c, wav_gt_c)
+                            loss_mel = F.l1_loss(mel_gpu(wav_pred_c), mel_gpu(wav_gt_c))
+                            _rms_p = torch.sqrt(wav_pred_dc.float().square().mean(dim=-1) + 1e-6)
+                            loss_rms = F.l1_loss(torch.log(_rms_p), torch.log(_rms_g))
+                            loss_vf0 = (F.l1_loss(vf0_pred.float(), f0_seg.float(), reduction="none") * v_mask).sum() / v_mask.sum().clamp(min=1)
+                            loss_vuv = F.binary_cross_entropy_with_logits(vuv_logit.float(), uv_seg.float())
+                            loss_pitch_osc = 3.0 * loss_vf0 + 1.0 * loss_vuv
+                            loss_ph_smooth, loss_noise_prior = vocoder_head_reg_loss(
+                                head_aux, uv_seg, n_fft=CFG["n_fft"], sample_rate=CFG["sample_rate"]
+                            )
+                            with torch.amp.autocast("cuda", dtype=voc_amp_dtype, enabled=voc_amp_enabled):
+                                _, fo, rfmaps, ffmaps = disc(wav_gt_dc, wav_pred_dc, no_grad_real=True)
+                                loss_adv = sum(torch.mean((f.float() - 1.0) ** 2) for f in fo)
+                                loss_fm = sum(
+                                    F.l1_loss(ff.float(), rf.float())
+                                    for rf_l, ff_l in zip(rfmaps, ffmaps)
+                                    for rf, ff in zip(rf_l[:-1], ff_l[:-1])
+                                )
+                            loss_adv_t = loss_adv
+                            loss_g = (
+                                1.0 * loss_stft + 35.0 * loss_mel + 3.0 * loss_phase
+                                + float(CFG.get("vocoder_rms_weight", 0.2)) * loss_rms
+                                + 0.15 * loss_ph_smooth + 0.05 * loss_noise_prior
+                                + loss_adv + 2.0 * loss_fm + 1.0 * loss_pitch_osc
+                            )
+                            scaler_g.scale(loss_g).backward()
                     finally:
                         for _p in disc.parameters():
                             _p.requires_grad_(True)
                 else:
-                    # a10 Stage 1: 热身期同步锁定跨帧相干相位与干净谐波/噪声分工
+                    # a11.1 Stage 1: 热身期同步锁定跨帧相干相位、干净谐波/噪声分工与温和响度标尺
                     loss_g = (
                         15.0 * (loss_stft + loss_mel) + 5.0 * loss_phase
+                        + 0.5 * loss_rms
                         + 0.25 * loss_ph_smooth + 0.10 * loss_noise_prior
                         + 2.0 * loss_pitch_osc
                     )
@@ -5520,6 +6832,19 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                 scaler_g.update()
                 sched_g.step()
 
+                if in_gan and voc_ema_decay_eff > 0.0:
+                    with torch.no_grad():
+                        if voc_ema is None:
+                            voc_ema = {k: p.detach().float().clone() for k, p in _voc_param_items}
+                            _voc_ema_list = [voc_ema[k] for k in _voc_param_names]
+                        else:
+                            _one_m = 1.0 - voc_ema_decay_eff
+                            if hasattr(torch, "_foreach_lerp_"):
+                                torch._foreach_lerp_(_voc_ema_list, [p.detach().float() for p in _voc_param_tensors], _one_m)
+                            else:
+                                for e_t, p_t in zip(_voc_ema_list, _voc_param_tensors):
+                                    e_t.mul_(voc_ema_decay_eff).add_(p_t.detach().float(), alpha=_one_m)
+
                 step += 1
                 pbar.update(1)
                 if step % 200 == 0 or step == total_steps:
@@ -5530,6 +6855,8 @@ def train_or_load_causal_vocoder(primary_acoustic_model: AetherAcousticModel = N
                         phs=f"{loss_phase.item():.3f}", vf0=f"{loss_vf0.item():.3f}", d=f"{loss_d_val:.2f}",
                     )
                 if step % 1000 == 0 or step == total_steps:
+                    if loss_adv_t is not None:
+                        loss_adv_val = float(loss_adv_t.item())
                     voc_history["steps"].append(step)
                     voc_history["stft"].append(round(loss_stft.item(), 4))
                     voc_history["mel"].append(round(loss_mel.item(), 4))
@@ -5726,19 +7053,19 @@ try:
                 bz_items=item.get("bznsyp_prosody_items"),
             )
             p_off = exp_out_off / f"{item['utt_id']}.wav"
-            sf.write(p_off, np.clip(wav_off, -1.0, 1.0), CFG["sample_rate"])
+            sf.write(p_off, soft_limit_wav(wav_off), CFG["sample_rate"])
 
             p_pre = None
             if PRETRAINED_VOCOS is not None and not use_pre_for_offline:
                 wav_pre, _ = synthesize_offline(model, item["text"], vocoder=None, use_pretrained_vocos=True, bz_items=item.get("bznsyp_prosody_items"))
                 p_pre = exp_out_pre / f"{item['utt_id']}.wav"
-                sf.write(p_pre, np.clip(wav_pre, -1.0, 1.0), CFG["sample_rate"])
+                sf.write(p_pre, soft_limit_wav(wav_pre), CFG["sample_rate"])
 
             p_str, seams, stream_diff = None, [], 0.0
             if model.is_streaming and CAUSAL_VOCODER is not None:
                 wav_str, _, seams = synthesize_streaming(model, item["text"], CAUSAL_VOCODER, bz_items=item.get("bznsyp_prosody_items"))
                 p_str = exp_out_str / f"{item['utt_id']}.wav"
-                sf.write(p_str, np.clip(wav_str, -1.0, 1.0), CFG["sample_rate"])
+                sf.write(p_str, soft_limit_wav(wav_str), CFG["sample_rate"])
                 L_min = min(len(wav_off), len(wav_str))
                 stream_diff = float(np.max(np.abs(wav_off[:L_min] - wav_str[:L_min]))) if L_min > 0 else 0.0
 
@@ -6126,7 +7453,7 @@ for exp_name, model in TRAINED_MODELS.items():
         f"stream TTFA={ttfa_stream_ms:.1f} ms（t=0 为 LLM 首 token，按 {CFG['llm_tok_rate']:.0f} token/s × {CFG['llm_chars_per_tok']} 字/token 吐字，"
         f"不含 LLM 首生成延迟）\n          RTF / TTFA 均为本机桌面 CPU 2 线程实测，不代表目标 ARM 板。"
     )
-    infer_params_m = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("aligner.", "mel_coarse_out."))) / 1e6
+    infer_params_m = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("aligner.", "mel_coarse_out.", "align_aux_head."))) / 1e6
     int8_path = STORAGE_ROOT / "runs" / f"{exp_name}_{CFG['acoustic_suffix']}" / "model_int8.pt"
     ac_size_mb = (int8_path.stat().st_size / 1e6) if int8_path.exists() else (infer_params_m * 4.0)
     e2e_params_m = round(infer_params_m + voc_params_m, 2)

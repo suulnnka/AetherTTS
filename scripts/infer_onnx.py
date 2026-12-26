@@ -96,16 +96,27 @@ def _resolve_model(onnx_dir: Path, stem: str, use_int8: bool) -> Path:
     return onnx_dir / f"{stem}.onnx"
 
 
+def soft_limit_wav(wav: np.ndarray, knee: float = 0.92, ceil: float = 0.99) -> np.ndarray:
+    """a11.2 软限幅：|x| <= knee 保持线性恒等，超过 knee 以 tanh 平滑压至 ceil，抑制偶发峰值硬削波。"""
+    w = np.asarray(wav, dtype=np.float32)
+    a = np.abs(w)
+    over = a > knee
+    if np.any(over):
+        span = ceil - knee
+        w = w.copy()
+        w[over] = np.sign(w[over]) * (knee + span * np.tanh((a[over] - knee) / span))
+    return np.clip(w, -1.0, 1.0)
+
+
 def save_wav(path: Path, wav: np.ndarray, sample_rate: int):
     path.parent.mkdir(parents=True, exist_ok=True)
-    wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+    wav = soft_limit_wav(np.asarray(wav, dtype=np.float32).reshape(-1))
     try:
         import soundfile as sf
 
         sf.write(str(path), wav, sample_rate)
     except ImportError:
-        pcm16 = np.clip(wav, -1.0, 1.0)
-        pcm16 = (pcm16 * 32767.0).astype(np.int16)
+        pcm16 = (wav * 32767.0).astype(np.int16)
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -526,6 +537,9 @@ class AetherONNXStreamingEngine:
             }
             for i, p in enumerate(vc["block_pads"]):
                 voc_st[f"block_cache_{i}"] = np.zeros((1, vd, p), dtype=np.float32)
+            voc_in_names = {inp.name for inp in self.voc_sess.get_inputs()} if self.voc_sess is not None else set()
+            if vc.get("has_noise_pos", False) or ("noise_pos" in voc_in_names):
+                voc_st["noise_pos"] = np.array([0], dtype=np.int64)
         return text_st, frame_st, voc_st
 
     def _run_text_step(self, p_win, l_win, b_win, commit_len: int, speed: float, text_st: dict):
