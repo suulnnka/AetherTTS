@@ -218,7 +218,7 @@ class AetherTTS:
         if list(ck["vocab"]) != lib.FRONTEND.vocab:
             raise RuntimeError(
                 f"aethertts_lib.py 前端词表与 checkpoint 不一致: {ac_path}\n"
-                "请先运行 python scripts/sync_phase1_script.py 重新同步，或指定匹配的 --acoustic-ckpt"
+                "请检查 scripts/aethertts_lib.py 词表版本，或指定匹配的 --acoustic-ckpt"
             )
         self.cfg = cfg
         self.sample_rate = int(cfg["sample_rate"])

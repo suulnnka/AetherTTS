@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-AetherTTS Phase 1 (a11) — 纯模型与前端基础设施定义库（import 零副作用）。
+AetherTTS — 核心模型、DSP 与中英音系前端定义库（单一真相源，import 零副作用）。
 
-由 scripts/sync_phase1_script.py 从 notebooks/AetherTTS_Colab_Phase1_Experiment.ipynb
-的 Cell 3 与 Cell 5 确定性生成（请勿手改本文件，修改 Notebook 后运行 sync_phase1_script.py 即可同步）。
+供训练脚本 (scripts/aethertts_phase1.py)、推理 (aethertts_infer.py)、
+ONNX 导出 (export_onnx.py)、量化蒸馏 (quantize_qad.py) 与诊断 (diagnose_phase1.py) 共同 import。
 """
 import json
 import math
@@ -276,39 +276,6 @@ def atomic_write_text(text: str, path: Path):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
-
-
-def save_progress_status(stage: str, detail: dict):
-    """在 STORAGE_ROOT/progress.json 实时记录运行进度，云盘/本地随时可一眼查看"""
-    prog_local = LOCAL_WORK / "progress.json"
-    prog_storage = STORAGE_ROOT / "progress.json"
-    try:
-        cur = json.loads(prog_storage.read_text(encoding="utf-8")) if prog_storage.exists() else {}
-    except Exception:
-        cur = {}
-    cur["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    cur["env_mode"] = ENV_MODE
-    cur["profile"] = CFG["profile"]
-    cur["dataset"] = CFG["dataset_source"]
-    cur.setdefault("stages", {})[stage] = detail
-    txt = json.dumps(cur, ensure_ascii=False, indent=2)
-    atomic_write_text(txt, prog_local)
-    sync_file_to_storage(prog_local, prog_storage)
-
-
-_STOP_REQUESTED = False
-
-
-def _handle_sigterm(signum, frame):
-    global _STOP_REQUESTED
-    _STOP_REQUESTED = True
-    print("\n[Signal] 收到 SIGTERM 停止信号，当前 step 完成后将立即执行紧急断点备份并安全退出！", flush=True)
-
-
-try:
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-except Exception:
-    pass
 
 
 # ------------------------------------------------------------------------------
@@ -1283,242 +1250,12 @@ class CausalConvNeXtBlock(nn.Module):
 
 
 # ==============================================================================
-# 5.1b [归档保留] 门控 DeltaNet（E4）训练期 log 空间分块并行
+# 5.2 序列主干：主力 E3 ChunkLookaheadBackbone（局部窗口相对 RoPE + NoPE Sinks + XSA，永久 O(1) 状态）
 # ==============================================================================
-SCAN_CHUNK = 32
-
-
-def pad_to_chunk(x: torch.Tensor, chunk: int = SCAN_CHUNK, value: float = 0.0) -> torch.Tensor:
-    pad = (-x.shape[1]) % chunk
-    return F.pad(x, (0, 0) * (x.dim() - 2) + (0, pad), value=value) if pad else x
-
-
-def unit_lower_tri_inverse(N: torch.Tensor) -> torch.Tensor:
-    L = N.shape[-1]
-    P, A = N, torch.eye(L, device=N.device, dtype=N.dtype).expand_as(N)
-    for _ in range(max(1, math.ceil(math.log2(L)))):
-        A = A + P @ A
-        P = P @ P
-    return A
-
-def _fp32_zone(fn):
-    """装饰器：在关闭 autocast 的上下文里执行被装饰函数（bf16 训练下仍保持 FP32 数值；入参首项须为 Tensor）。"""
-    import functools
-
-    @functools.wraps(fn)
-    def _wrapped(*args, **kwargs):
-        with torch.autocast(args[0].device.type, enabled=False):
-            return fn(*args, **kwargs)
-    return _wrapped
-
-
-@_fp32_zone  # 分块 WY 扫描全程 FP32：autocast 会把 einsum / @ 降到 bf16，破坏与推理期递推的数值等价
-def gated_delta_rule_chunkwise(q, k, v, beta, log_alpha, S_init, chunk: int = SCAN_CHUNK):
-    T = q.shape[1]
-    q, k, v, beta, log_alpha = (pad_to_chunk(t, chunk) for t in (q, k, v, beta, log_alpha))
-    S, ys = S_init, []
-    for s0 in range(0, q.shape[1], chunk):
-        qc, kc, vc = (t[:, s0:s0 + chunk].transpose(1, 2) for t in (q, k, v))
-        bc, la = beta[:, s0:s0 + chunk].transpose(1, 2), log_alpha[:, s0:s0 + chunk].transpose(1, 2)
-        L = qc.shape[2]
-        tri = torch.ones(L, L, device=q.device, dtype=torch.bool)
-        strict_mask = torch.tril(tri, diagonal=-1)
-        causal_mask = torch.tril(tri)
-        log_G = torch.cumsum(la, dim=-1)
-        G = log_G.exp()
-        log_ratio = log_G[..., :, None] - log_G[..., None, :]
-        ratio_strict = torch.where(strict_mask, log_ratio, torch.zeros_like(log_ratio)).exp() * strict_mask
-        ratio_causal = torch.where(causal_mask, log_ratio, torch.zeros_like(log_ratio)).exp() * causal_mask
-        tail_ratio = (log_G[..., -1:] - log_G).exp()
-        T_mat = bc[..., None] * torch.einsum("bhik,bhjk->bhij", kc, kc) * ratio_strict
-        R = bc[..., None] * (vc - G[..., None] * torch.einsum("bhik,bhkv->bhiv", kc, S))
-        W = unit_lower_tri_inverse(-T_mat) @ R
-        y = G[..., None] * torch.einsum("bhik,bhkv->bhiv", qc, S) \
-            + (torch.einsum("bhik,bhjk->bhij", qc, kc) * ratio_causal) @ W
-        S = G[..., -1][..., None, None] * S + torch.einsum("bhik,bhi,bhiv->bhkv", kc, tail_ratio, W)
-        ys.append(y)
-    return torch.cat(ys, dim=2).transpose(1, 2)[:, :T], S
-
-
-def gated_delta_rule_recurrent(q, k, v, beta, log_alpha, S):
-    ys = []
-    for t in range(q.shape[1]):
-        a, b = torch.exp(log_alpha[:, t])[..., None, None], beta[:, t][..., None, None]
-        S_dec = a * S
-        S = S_dec + b * torch.einsum("bhk,bhv->bhkv", k[:, t], v[:, t] - torch.einsum("bhk,bhkv->bhv", k[:, t], S_dec))
-        ys.append(torch.einsum("bhkv,bhk->bhv", S, q[:, t]))
-    return torch.stack(ys, dim=1), S
-
-
-# ==============================================================================
-# 5.2 序列主干：主力 E3 ChunkLookaheadBackbone（局部窗口相对 RoPE，永久 O(1) 状态）+ 归档保留主干
-# ==============================================================================
-def apply_rope(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-    dh = x.shape[-1]
-    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dh, 2, device=x.device, dtype=torch.float32) / dh))
-    freqs = torch.outer(pos.to(torch.float32), inv_freq)
-    cos = freqs.cos()[None, None, :, :].to(x.dtype)
-    sin = freqs.sin()[None, None, :, :].to(x.dtype)
-    x1, x2 = x[..., 0::2], x[..., 1::2]
-    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
-
-
 def _apply_rope_with_cache(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     x1, x2 = x[..., 0::2], x[..., 1::2]
     return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
 
-
-class OfflineBiTransformerBackbone(nn.Module):
-    """[归档保留] E0 非流式全双向 Transformer"""
-
-    def __init__(self, d_model: int = 256, n_layers: int = 4, n_heads: int = 4, d_ff: int = 896):
-        super().__init__()
-        self.is_streaming = False
-        layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=n_heads, dim_feedforward=d_ff,
-            dropout=0.1, activation="gelu", batch_first=True, norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=n_layers, enable_nested_tensor=False)
-        self.pos_emb = nn.Embedding(512, d_model)
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
-        T = x.shape[1]
-        pos = torch.arange(T, device=x.device).clamp(max=511)
-        h = x + self.pos_emb(pos)[None, :, :]
-        pad_mask = (~mask) if mask is not None else None
-        return self.encoder(h, src_key_padding_mask=pad_mask)
-
-
-class ConvUniGRUBackbone(nn.Module):
-    """[归档保留] E1 Causal ConvNeXt + Uni-GRU"""
-
-    def __init__(self, d_model: int = 256, k_left: int = 3, lookahead: int = 4, n_conv: int = 4):
-        super().__init__()
-        self.is_streaming = True
-        self.lookahead_layer = CentralizedLookaheadBlock(d_model, k_left=k_left, lookahead=lookahead, mult=2)
-        self.convs = nn.ModuleList([CausalConvNeXtBlock(d_model, kernel_size=5, mult=3) for _ in range(n_conv)])
-        self.gru_norm = nn.LayerNorm(d_model)
-        self.gru = nn.GRU(d_model, d_model, num_layers=2, batch_first=True, bidirectional=False)
-        self.out_norm = nn.LayerNorm(d_model)
-        self.out_ffn = nn.Sequential(nn.Linear(d_model, d_model * 3), nn.GELU(), nn.Linear(d_model * 3, d_model))
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
-        h = self.lookahead_layer(x)
-        for blk in self.convs:
-            h = blk(h)
-        gru_out, _ = self.gru(self.gru_norm(h))
-        h = h + gru_out
-        return h + self.out_ffn(self.out_norm(h))
-
-    def init_state(self, batch_size: int, device, dtype):
-        return {
-            "la": self.lookahead_layer.init_state(batch_size, device, dtype),
-            "convs": [blk.init_state(batch_size, device, dtype) for blk in self.convs],
-            "gru": torch.zeros(2, batch_size, self.gru.hidden_size, device=device, dtype=dtype),
-        }
-
-    def forward_step(self, x_new: torch.Tensor, state: dict, is_final: bool = False):
-        h, la_st = self.lookahead_layer.forward_step(x_new, state["la"], is_final=is_final)
-        if h.shape[1] == 0:
-            return h, {"la": la_st, "convs": state["convs"], "gru": state["gru"]}
-        new_convs = []
-        for blk, cst in zip(self.convs, state["convs"]):
-            h, nc = blk.forward_step(h, cst)
-            new_convs.append(nc)
-        gru_out, new_gru = self.gru(self.gru_norm(h), state["gru"])
-        h = h + gru_out
-        h = h + self.out_ffn(self.out_norm(h))
-        return h, {"la": la_st, "convs": new_convs, "gru": new_gru}
-
-
-class SWAConvLayer(nn.Module):
-    """[归档保留] E2 滑窗自注意力（同步升级为未旋转 K 缓存 + 局部窗口相对 RoPE，无位置溢出）"""
-
-    def __init__(self, d_model: int = 256, n_heads: int = 4, window_size: int = 48):
-        super().__init__()
-        self.d_model = d_model
-        self.n_heads = n_heads
-        self.head_dim = d_model // n_heads
-        self.window_size = window_size
-        self.norm1 = nn.LayerNorm(d_model)
-        self.qkv = nn.Linear(d_model, d_model * 3)
-        self.proj = nn.Linear(d_model, d_model)
-        self.conv_ffn = CausalConvNeXtBlock(d_model, kernel_size=5, mult=2)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, T, D = x.shape
-        qkv = self.qkv(self.norm1(x)).view(B, T, 3, self.n_heads, self.head_dim)
-        q, k, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]
-        pos = torch.arange(T, device=x.device)
-        q, k = apply_rope(q, pos), apply_rope(k, pos)
-        diff = pos[:, None] - pos[None, :]
-        allow = (diff >= 0) & (diff < self.window_size)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        scores = scores.masked_fill(~allow[None, None, :, :], torch.finfo(scores.dtype).min)
-        out = torch.matmul(torch.softmax(scores, dim=-1), v).transpose(1, 2).contiguous().view(B, T, D)
-        return self.conv_ffn(x + self.proj(out))
-
-    def init_state(self, batch_size: int, device, dtype):
-        return {
-            "k": torch.zeros(batch_size, self.n_heads, 0, self.head_dim, device=device, dtype=dtype),
-            "v": torch.zeros(batch_size, self.n_heads, 0, self.head_dim, device=device, dtype=dtype),
-            "conv": self.conv_ffn.init_state(batch_size, device, dtype),
-        }
-
-    def forward_step(self, x: torch.Tensor, state: dict):
-        B, C, D = x.shape
-        if C == 0:
-            return x, state
-        qkv = self.qkv(self.norm1(x)).view(B, C, 3, self.n_heads, self.head_dim)
-        q_raw, k_raw, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]
-        k_cat_raw = torch.cat([state["k"], k_raw], dim=2)
-        v_all = torch.cat([state["v"], v], dim=2)
-        k_len = k_cat_raw.shape[2]
-        pos_k = torch.arange(k_len, device=x.device)
-        pos_q = torch.arange(k_len - C, k_len, device=x.device)
-        q = apply_rope(q_raw, pos_q)
-        k_all = apply_rope(k_cat_raw, pos_k)
-        diff = pos_q[:, None] - pos_k[None, :]
-        allow = (diff >= 0) & (diff < self.window_size)
-        scores = torch.matmul(q, k_all.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        scores = scores.masked_fill(~allow[None, None, :, :], torch.finfo(scores.dtype).min)
-        out = torch.matmul(torch.softmax(scores, dim=-1), v_all).transpose(1, 2).contiguous().view(B, C, D)
-        x, new_conv = self.conv_ffn.forward_step(x + self.proj(out), state["conv"])
-        keep = self.window_size - 1
-        return x, {
-            "k": k_cat_raw[:, :, -keep:, :] if keep > 0 else k_cat_raw[:, :, :0, :],
-            "v": v_all[:, :, -keep:, :] if keep > 0 else v_all[:, :, :0, :],
-            "conv": new_conv,
-        }
-
-
-class SWABackbone(nn.Module):
-    """[归档保留] E2 浅前瞻 + SWA"""
-
-    def __init__(self, d_model: int = 256, k_left: int = 3, lookahead: int = 4, n_layers: int = 5, n_heads: int = 4, window_size: int = 48):
-        super().__init__()
-        self.is_streaming = True
-        self.lookahead_layer = CentralizedLookaheadBlock(d_model, k_left=k_left, lookahead=lookahead, mult=2)
-        self.layers = nn.ModuleList([SWAConvLayer(d_model, n_heads=n_heads, window_size=window_size) for _ in range(n_layers)])
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
-        h = self.lookahead_layer(x)
-        for l in self.layers:
-            h = l(h)
-        return h
-
-    def init_state(self, batch_size: int, device, dtype):
-        return {"la": self.lookahead_layer.init_state(batch_size, device, dtype), "layers": [l.init_state(batch_size, device, dtype) for l in self.layers]}
-
-    def forward_step(self, x_new: torch.Tensor, state: dict, is_final: bool = False):
-        h, la_st = self.lookahead_layer.forward_step(x_new, state["la"], is_final=is_final)
-        if h.shape[1] == 0:
-            return h, {"la": la_st, "layers": state["layers"]}
-        new_layers = []
-        for l, st in zip(self.layers, state["layers"]):
-            h, nst = l.forward_step(h, st)
-            new_layers.append(nst)
-        return h, {"la": la_st, "layers": new_layers}
 
 
 def _exclusive_self_attention_proj(y: torch.Tensor, v_q: torch.Tensor) -> torch.Tensor:
@@ -1833,94 +1570,6 @@ class ChunkLookaheadBackbone(nn.Module):
         out = torch.cat(emits, dim=1) if emits else torch.zeros(buf.shape[0], 0, self.d_model, device=buf.device, dtype=buf.dtype)
         return out, {"buf": buf, "layers": layer_states, "started": started}
 
-
-class GatedDeltaNetBlock(nn.Module):
-    """[归档保留] 标准门控 DeltaNet"""
-
-    def __init__(self, d_model: int = 256, n_heads: int = 4, ffn_hidden: int = 384, d_conv: int = 4):
-        super().__init__()
-        self.d_model = d_model
-        self.n_heads = n_heads
-        self.head_dim = d_model // n_heads
-        self.norm1 = nn.LayerNorm(d_model)
-        self.qkv = nn.Linear(d_model, d_model * 3, bias=False)
-        self.qkv_conv = CausalConv1d(d_model * 3, d_model * 3, kernel_size=d_conv, groups=d_model * 3)
-        self.ba_proj = nn.Linear(d_model, n_heads * 2, bias=True)
-        with torch.no_grad():
-            self.ba_proj.bias[:n_heads].zero_()
-            self.ba_proj.bias[n_heads:].fill_(2.0)
-        self.z = nn.Linear(d_model, d_model, bias=False)
-        self.o_norm = nn.GroupNorm(n_heads, d_model)
-        self.out_proj = nn.Linear(d_model, d_model, bias=False)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.ffn_gate = nn.Linear(d_model, ffn_hidden, bias=False)
-        self.ffn_up = nn.Linear(d_model, ffn_hidden, bias=False)
-        self.ffn_down = nn.Linear(ffn_hidden, d_model, bias=False)
-
-    def _run(self, x: torch.Tensor, attn, conv_state, S_init):
-        B, T, D = x.shape
-        xn = self.norm1(x)
-        qkv_in = self.qkv(xn).transpose(1, 2)
-        if conv_state is None:
-            qkv_c, new_conv = F.silu(self.qkv_conv(qkv_in).transpose(1, 2)), None
-        else:
-            qkv_raw, new_conv = self.qkv_conv.forward_step(qkv_in, conv_state)
-            qkv_c = F.silu(qkv_raw.transpose(1, 2))
-        q, k, v = qkv_c.reshape(B, T, 3, self.n_heads, self.head_dim).float().unbind(2)
-        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
-        b_logit, a_logit = self.ba_proj(xn).float().reshape(B, T, 2, self.n_heads).unbind(2)
-        beta, log_alpha = torch.sigmoid(b_logit), F.logsigmoid(a_logit)
-        if S_init is None:
-            S_init = torch.zeros(B, self.n_heads, self.head_dim, self.head_dim, device=x.device, dtype=torch.float32)
-        o, S = attn(q, k, v, beta, log_alpha, S_init)
-        y = self.o_norm(o.reshape(B * T, D).to(x.dtype)).reshape(B, T, D) * F.silu(self.z(xn))
-        h = x + self.out_proj(y)
-        xc = self.norm2(h)
-        return h + self.ffn_down(F.silu(self.ffn_gate(xc)) * self.ffn_up(xc)), new_conv, S
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self._run(x, gated_delta_rule_chunkwise, None, None)[0]
-
-    def init_state(self, batch_size: int, device, dtype):
-        return {
-            "conv": self.qkv_conv.init_state(batch_size, device, dtype),
-            "S": torch.zeros(batch_size, self.n_heads, self.head_dim, self.head_dim, device=device, dtype=torch.float32),
-        }
-
-    def forward_step(self, x: torch.Tensor, state: dict):
-        if x.shape[1] == 0:
-            return x, state
-        out, new_conv, S = self._run(x, gated_delta_rule_recurrent, state["conv"], state["S"])
-        return out, {"conv": new_conv, "S": S}
-
-
-class GatedDeltaNetBackbone(nn.Module):
-    """[归档保留] E4 浅前瞻 + 标准门控 DeltaNet"""
-
-    def __init__(self, d_model: int = 256, k_left: int = 3, lookahead: int = 4, n_layers: int = 5, n_heads: int = 4):
-        super().__init__()
-        self.is_streaming = True
-        self.lookahead_layer = CentralizedLookaheadBlock(d_model, k_left=k_left, lookahead=lookahead, mult=2)
-        self.layers = nn.ModuleList([GatedDeltaNetBlock(d_model, n_heads=n_heads, ffn_hidden=384, d_conv=4) for _ in range(n_layers)])
-
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
-        h = self.lookahead_layer(x)
-        for l in self.layers:
-            h = l(h)
-        return h
-
-    def init_state(self, batch_size: int, device, dtype):
-        return {"la": self.lookahead_layer.init_state(batch_size, device, dtype), "layers": [l.init_state(batch_size, device, dtype) for l in self.layers]}
-
-    def forward_step(self, x_new: torch.Tensor, state: dict, is_final: bool = False):
-        h, la_st = self.lookahead_layer.forward_step(x_new, state["la"], is_final=is_final)
-        if h.shape[1] == 0:
-            return h, {"la": la_st, "layers": state["layers"]}
-        new_layers = []
-        for l, st in zip(self.layers, state["layers"]):
-            h, nst = l.forward_step(h, st)
-            new_layers.append(nst)
-        return h, {"la": la_st, "layers": new_layers}
 
 
 # ==============================================================================
@@ -2487,18 +2136,10 @@ class AetherAcousticModel(nn.Module):
         nn.init.normal_(self.frame_phase_proj.weight, std=0.02)
         nn.init.zeros_(self.frame_phase_proj.bias)
 
-        if backbone_type == "offline_transformer":
-            self.backbone = OfflineBiTransformerBackbone(d_model=d_model, n_layers=4, n_heads=4, d_ff=896)
-        elif backbone_type == "conv_gru":
-            self.backbone = ConvUniGRUBackbone(d_model=d_model, k_left=k_left, lookahead=lookahead, n_conv=4)
-        elif backbone_type == "swa":
-            self.backbone = SWABackbone(d_model=d_model, k_left=k_left, lookahead=lookahead, n_layers=5, n_heads=4, window_size=swa_window)
-        elif backbone_type == "chunk_attn":
+        if backbone_type == "chunk_attn":
             self.backbone = ChunkLookaheadBackbone(d_model=d_model, chunk_size=chunk_size, lookahead=lookahead, n_layers=5, n_heads=4, window_size=swa_window, dropout=dropout, first_lookahead=self.first_lookahead, num_sinks=self.num_sinks, use_xsa=self.use_xsa)
-        elif backbone_type == "gdn":
-            self.backbone = GatedDeltaNetBackbone(d_model=d_model, k_left=k_left, lookahead=lookahead, n_layers=5, n_heads=4)
         else:
-            raise ValueError(f"Unknown backbone_type: {backbone_type}")
+            raise ValueError(f"Unsupported backbone_type: {backbone_type} (only chunk_attn is active)")
 
         self.is_streaming = self.backbone.is_streaming
         self.aligner = AlignmentEncoder(n_mels=n_mels, d_text=d_model, d_attn=80)

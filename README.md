@@ -64,12 +64,10 @@ python scripts/aethertts_server_onnx.py           # http://127.0.0.1:8001
 AetherTTS/
 ├── README.md                                     # 项目总览与路线图（本文件）
 ├── notebooks/
-│   └── AetherTTS_Colab_Phase1_Experiment.ipynb   # 单一真相源 Notebook（训练 / 模型 / 评测代码均以此为准）
+│   └── AetherTTS_Colab_Phase1_Experiment.ipynb   # Google Colab / Jupyter 薄启动壳（调用 scripts/aethertts_phase1.py 与可视化试听）
 ├── scripts/
-│   ├── aethertts_phase1.py                       # 独立训练与评测 CLI（含 --selftest / --profile-steps），由 sync 脚本生成
-│   ├── aethertts_lib.py                          # 无副作用纯模型与音系前端库，由 sync 脚本生成，供诊断 / 推理 import
-│   ├── sync_phase1_script.py                     # Notebook -> aethertts_lib.py + aethertts_phase1.py 同步与校验
-│   ├── run_phase1_local.py                       # Notebook 顺序执行包装器
+│   ├── aethertts_lib.py                          # 单一真相源：核心模型、DSP 与中英音系前端库（无副作用，供训练/诊断/导出/推理 import）
+│   ├── aethertts_phase1.py                       # 单一真相源：独立训练、门禁自检（--selftest）与评测 CLI（直接 import aethertts_lib）
 │   ├── diagnose_phase1.py                        # 8 链路逐级隔离诊断、对齐取证与 ChunkAttn 校验
 │   ├── export_onnx.py                            # 离线两段式 + 三段式流式 ONNX 导出（默认 W8A32 INT8 + 数值一致性校验）
 │   ├── quantize_qad.py                           # 两阶段 INT8 W8A32 量化感知蒸馏（QAD）+ 自动导出 ONNX
