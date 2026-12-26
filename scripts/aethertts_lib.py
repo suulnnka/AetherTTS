@@ -2553,18 +2553,23 @@ class AetherAcousticModel(nn.Module):
         h_frame = h_frame + self._frame_phase_embed(durations, h_frame.shape[1], h_frame.dtype)
         return h_frame * valid.to(h_frame.dtype), out_lens
 
-    def _condition_decoder(self, h_pre: torch.Tensor, f0_val: torch.Tensor, uv_prob: torch.Tensor, e_val: torch.Tensor, mel_mask: torch.Tensor = None, return_coarse: bool = False):
+    def _condition_decoder(self, h_pre: torch.Tensor, f0_val: torch.Tensor, uv_prob: torch.Tensor, e_val: torch.Tensor, mel_mask: torch.Tensor = None, return_coarse: bool = False, decoder_fn=None):
         # 清音帧 (uv_prob -> 0) 自动屏蔽伪插值 F0，杜绝清擦音/塞擦音声母被谐波污染
         f0_voiced = (f0_val * uv_prob).unsqueeze(-1)
         h_dec = h_pre + self.f0_emb(f0_voiced) + self.uv_emb(uv_prob.unsqueeze(-1)) + self.energy_emb(e_val.unsqueeze(-1))
         if mel_mask is not None:
             h_dec = h_dec * mel_mask[:, :, None].to(h_pre.dtype)
         mel_coarse = None
-        mid_idx = len(self.frame_decoder) // 2 - 1
-        for idx, blk in enumerate(self.frame_decoder):
-            h_dec = blk(h_dec)
-            if return_coarse and idx == mid_idx and not isinstance(self.mel_coarse_out, nn.Identity):
-                mel_coarse = self.mel_coarse_out(h_dec).transpose(1, 2)
+        if decoder_fn is not None:
+            h_dec, h_mid = decoder_fn(h_dec)
+            if return_coarse and h_mid is not None and not isinstance(self.mel_coarse_out, nn.Identity):
+                mel_coarse = self.mel_coarse_out(h_mid).transpose(1, 2)
+        else:
+            mid_idx = len(self.frame_decoder) // 2 - 1
+            for idx, blk in enumerate(self.frame_decoder):
+                h_dec = blk(h_dec)
+                if return_coarse and idx == mid_idx and not isinstance(self.mel_coarse_out, nn.Identity):
+                    mel_coarse = self.mel_coarse_out(h_dec).transpose(1, 2)
         mel_final = self.mel_out(h_dec).transpose(1, 2)
         return (mel_final, mel_coarse) if return_coarse else mel_final
 
@@ -2577,7 +2582,7 @@ class AetherAcousticModel(nn.Module):
         mel_out = self._condition_decoder(h_pre, f0_pred, uv_prob, e_pred, mel_mask=None)
         return mel_out, f0_pred, uv_prob, e_pred
 
-    def forward_train(self, phoneme_ids, lang_ids, text_lens, mel_gt, f0_gt, energy_gt, mel_lens, step_ratio: float = 1.0, boundary_ids: torch.Tensor = None, uv_gt: torch.Tensor = None):
+    def forward_train(self, phoneme_ids, lang_ids, text_lens, mel_gt, f0_gt, energy_gt, mel_lens, step_ratio: float = 1.0, boundary_ids: torch.Tensor = None, uv_gt: torch.Tensor = None, decoder_fn=None):
         B, T_max = phoneme_ids.shape
         F_max = mel_gt.shape[-1]
         text_mask = torch.arange(T_max, device=phoneme_ids.device)[None, :] < text_lens[:, None]
@@ -2667,7 +2672,7 @@ class AetherAcousticModel(nn.Module):
         uv_in = uv_prob.detach() if use_pred else uv_gt.to(h_pre.dtype)
         e_in = energy_pred.detach() if use_pred else energy_gt
 
-        mel_pred, mel_coarse = self._condition_decoder(h_pre, f0_in, uv_in, e_in, mel_mask=mel_mask, return_coarse=True)
+        mel_pred, mel_coarse = self._condition_decoder(h_pre, f0_in, uv_in, e_in, mel_mask=mel_mask, return_coarse=True, decoder_fn=decoder_fn)
         m_denom = mel_mask.sum().clamp(min=1) * self.n_mels
         freq_w = get_mel_freq_weights(self.n_mels, mel_pred.device, mel_pred.dtype, effective_fmax=self.effective_fmax)
         loss_mel = (F.l1_loss(mel_pred, mel_gt, reduction="none") * freq_w * mel_mask[:, None, :]).sum() / m_denom
@@ -3179,6 +3184,14 @@ class CausalHarmonicSource(nn.Module):
             with torch.no_grad():
                 nn.init.normal_(self.tilt_head.weight, std=0.01)
                 nn.init.zeros_(self.tilt_head.bias)
+            # a11.2 闭式谐波频域衰减物理边界 [alpha_min, alpha_span, logit_bias, r_max]
+            # 持久化入 state_dict；加载缺失该键的历史 a11.1 权重时自动回退至 a11.1 边界 [0.06, 0.54, 0.6931472, 0.988]
+            self.register_buffer(
+                "tilt_bounds",
+                torch.tensor([0.14, 0.46, 1.2809338, 0.968], dtype=torch.float32),
+                persistent=True,
+            )
+            self._tilt_cfg = (0.14, 0.46, 1.2809338, 0.968)
         feat_dim = n_cond_harm * 2 + 2
         self.in_proj = nn.Linear(feat_dim, dim)
         nn.init.normal_(self.in_proj.weight, std=0.02); nn.init.zeros_(self.in_proj.bias)
@@ -3192,6 +3205,17 @@ class CausalHarmonicSource(nn.Module):
         # 归一化使恒定滤波器下谐波载波 RMS ≈ 0.11（与语音响度归一化同量级）
         amps = amps / (torch.sqrt(0.5 * (amps ** 2).sum()) + 1e-8) * 0.11
         self.register_buffer("harm_amps", amps, persistent=False)
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        if self.osc_mode == "closed_form":
+            tb_key = prefix + "tilt_bounds"
+            if tb_key not in state_dict and (prefix + "tilt_head.weight") in state_dict:
+                # 兼容历史 a11.1 权重：自动注入 a11.1 频域衰减边界，避免按 a11.2 公式静默偏移
+                state_dict = dict(state_dict)
+                state_dict[tb_key] = torch.tensor([0.06, 0.54, 0.6931472, 0.988], dtype=torch.float32)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        if self.osc_mode == "closed_form" and hasattr(self, "tilt_bounds"):
+            self._tilt_cfg = tuple(float(x) for x in self.tilt_bounds.detach().cpu().tolist())
 
     def _oscillate(self, log_f0_pred: torch.Tensor, uv_logit: torch.Tensor, out_dtype: torch.dtype, phi_init: torch.Tensor = None, prev_f0: torch.Tensor = None, raw_r: torch.Tensor = None):
         # ★ 严格梯度隔离：log_f0 / uv_logit / 相位积分 / k_nyq 整段置于 no_grad()，杜绝 GAN/Mel 梯度反冲 pitch_out
@@ -3272,12 +3296,13 @@ class CausalHarmonicSource(nn.Module):
 
         if self.osc_mode == "closed_form":
             with torch.autocast(f0_in.device.type, enabled=False):
-                # a11.2: 音高无关频域衰减 α ∈ [0.14, 0.60] Np/kHz（初值仍为 0.24 Np/kHz ≈ -2.08 dB/kHz，收紧下界与 r 上界 0.968 以抑制 6–12 kHz 过亮与低 F0 零相位脉冲削波）
+                # 音高无关频域衰减 α ∈ [alpha_min, alpha_min+alpha_span] Np/kHz（a11.2 默认 [0.14, 0.60], r_max=0.968；自动兼容 a11.1 权重）
+                _a_min, _a_span, _a_bias, _r_max = self._tilt_cfg
                 if raw_r is not None:
-                    alpha = 0.14 + 0.46 * torch.sigmoid(raw_r.float() - 1.2809338)
+                    alpha = _a_min + _a_span * torch.sigmoid(raw_r.float() - _a_bias)
                 else:
                     alpha = torch.full((B, C, 1), 0.24, device=f0_in.device, dtype=torch.float32)
-                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.968)
+                r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=_r_max)
                 one_m_r = 1.0 - r
                 r2 = r * r
                 rk = torch.pow(r, k_int)
@@ -3615,6 +3640,18 @@ def vocoder_head_reg_loss(head_aux: dict, uv_gt: torch.Tensor, n_fft: int = 1024
 
 def count_params_m(model: nn.Module) -> float:
     return sum(p.numel() for p in model.parameters()) / 1e6
+
+
+def soft_limit_wav(wav, knee: float = 0.92, ceil: float = 0.99):
+    """a11.2 软限幅：|x| <= knee 保持线性恒等，超过 knee 以 tanh 平滑压至 ceil，消除偶发峰值硬削波。"""
+    w = np.asarray(wav, dtype=np.float32)
+    a = np.abs(w)
+    over = a > knee
+    if np.any(over):
+        span = ceil - knee
+        w = w.copy()
+        w[over] = np.sign(w[over]) * (knee + span * np.tanh((a[over] - knee) / span))
+    return np.clip(w, -1.0, 1.0)
 
 def _make_adamw(params, **kwargs):
     """CUDA 上默认启用 fused=True（单 kernel 合并更新，数学完全等价）；不支持的环境自动回退标准 AdamW。"""

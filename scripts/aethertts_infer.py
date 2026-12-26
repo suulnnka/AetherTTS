@@ -385,7 +385,7 @@ def main():
         wav = tts.synthesize(args.text, speed=args.speed)
     elapsed = time.perf_counter() - t0
 
-    wav = np.clip(wav, -1.0, 1.0)
+    wav = lib.soft_limit_wav(wav)
     sf.write(args.out, wav, tts.sample_rate)
     dur = len(wav) / tts.sample_rate
     print(f"[Saved] {args.out} | quant={tts.quantization_label} | 时长 {dur:.2f} s | 合成耗时 {elapsed * 1000:.0f} ms (RTF {elapsed / max(dur, 1e-6):.3f})")

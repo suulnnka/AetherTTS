@@ -669,11 +669,16 @@ def _harmonic_oscillate_onnx(
         one_m_cos = 2.0 * sin_half * sin_half
         cos_k = torch.cos((2.0 * math.pi * pg_k).to(torch.float32))
         cos_k1 = torch.cos((2.0 * math.pi * pg_k1).to(torch.float32))
+        if hasattr(harm, "tilt_bounds"):
+            _tb = harm.tilt_bounds.detach().cpu().tolist()
+            _a_min, _a_span, _a_bias, _r_max = float(_tb[0]), float(_tb[1]), float(_tb[2]), float(_tb[3])
+        else:
+            _a_min, _a_span, _a_bias, _r_max = 0.14, 0.46, 1.2809338, 0.968
         if raw_r is not None:
-            alpha = 0.14 + 0.46 * torch.sigmoid(raw_r.float() - 1.2809338)
+            alpha = _a_min + _a_span * torch.sigmoid(raw_r.float() - _a_bias)
         else:
             alpha = torch.full_like(k_int, 0.24)
-        r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=0.968)
+        r = torch.exp(-alpha * (f0_f32 / 1000.0)).clamp(min=0.70, max=_r_max)
         one_m_r = 1.0 - r
         r2 = r * r
         rk = torch.pow(r, k_int)

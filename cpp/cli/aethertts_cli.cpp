@@ -42,8 +42,17 @@ bool WriteWav16(const std::string& path,
   ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
 
   std::vector<int16_t> pcm(samples.size());
+  constexpr float kKnee = 0.92f;
+  constexpr float kCeil = 0.99f;
+  constexpr float kSpan = kCeil - kKnee;
   for (size_t i = 0; i < samples.size(); ++i) {
-    float v = std::max(-1.0f, std::min(1.0f, samples[i]));
+    float v = samples[i];
+    float a = std::fabs(v);
+    if (a > kKnee) {
+      float lim = kKnee + kSpan * std::tanh((a - kKnee) / kSpan);
+      v = (v >= 0.0f) ? lim : -lim;
+    }
+    v = std::max(-1.0f, std::min(1.0f, v));
     pcm[i] = static_cast<int16_t>(std::lround(v * 32767.0f));
   }
   if (!pcm.empty()) {
